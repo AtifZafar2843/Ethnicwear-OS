@@ -1,12 +1,11 @@
 import React, { useState } from 'react';
-import { Users, Plus, Phone, Briefcase, UserCheck, Trash2, Edit2, AlertCircle, CheckCircle } from 'lucide-react';
+import { Users, Plus, Phone, Briefcase, Trash2, AlertCircle, CheckCircle } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function KarigarManager({ API_BASE, karigars, onKarigarsUpdate }) {
   const [showModal, setShowModal] = useState(false);
   const [name, setName] = useState('');
   const [contactNumber, setContactNumber] = useState('');
-  const [specialization, setSpecialization] = useState('Kurti Specialist');
   
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -23,31 +22,19 @@ export default function KarigarManager({ API_BASE, karigars, onKarigarsUpdate })
 
     try {
       if (isSupabaseConfigured) {
-        // Insert into karigars table directly in Supabase
-        const { data, error: sbError } = await supabase
-          .from('karigars')
-          .insert([
-            {
-              name: name.trim(),
-              contact_number: contactNumber.trim()
-            }
-          ])
-          .select();
-
-        if (sbError) throw sbError;
-      } else {
-        // Insert via local Express backend API
-        const res = await fetch(`${API_BASE}/karigars`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: name.trim(),
-            contact_number: contactNumber.trim()
-          })
+        // Use RPC function or direct safe insert
+        const { data, error: rpcError } = await supabase.rpc('fn_add_karigar', {
+          p_name: name.trim(),
+          p_contact_number: contactNumber.trim()
         });
 
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to add karigar');
+        if (rpcError) {
+          // Direct fallback table insert
+          const { error: sbError } = await supabase
+            .from('karigars')
+            .insert([{ name: name.trim(), contact_number: contactNumber.trim() }]);
+          if (sbError) throw sbError;
+        }
       }
 
       setSuccessMsg(`Karigar "${name}" added successfully!`);
@@ -72,8 +59,6 @@ export default function KarigarManager({ API_BASE, karigars, onKarigarsUpdate })
           .delete()
           .eq('karigar_id', karigarId);
         if (sbError) throw sbError;
-      } else {
-        await fetch(`${API_BASE}/karigars/${karigarId}`, { method: 'DELETE' });
       }
       if (onKarigarsUpdate) onKarigarsUpdate();
     } catch (err) {
@@ -106,7 +91,7 @@ export default function KarigarManager({ API_BASE, karigars, onKarigarsUpdate })
       )}
 
       {/* Karigars Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '1.25rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '1.25rem' }}>
         {karigars.length === 0 ? (
           <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2.5rem 1rem' }}>
             <Users size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
@@ -190,9 +175,6 @@ export default function KarigarManager({ API_BASE, karigars, onKarigarsUpdate })
                   onChange={(e) => setContactNumber(e.target.value)}
                   required
                 />
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'block', marginTop: '0.25rem' }}>
-                  Used for karigar identification and mobile SMS/OTP login.
-                </span>
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>

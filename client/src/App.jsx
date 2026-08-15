@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, Layers, Package, ShoppingBag, Scissors, ShieldCheck, UserCheck, Users } from 'lucide-react';
+import { LayoutDashboard, Layers, Package, ShoppingBag, Scissors, ShieldCheck, UserCheck, Users, LogOut } from 'lucide-react';
 import OwnerDashboard from './components/OwnerDashboard';
 import DesignMaster from './components/DesignMaster';
 import StockItems from './components/StockItems';
@@ -7,17 +7,37 @@ import OrderManagement from './components/OrderManagement';
 import KarigarInterface from './components/KarigarInterface';
 import QCAndDispatch from './components/QCAndDispatch';
 import KarigarManager from './components/KarigarManager';
+import AuthLogin from './components/AuthLogin';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
-const API_BASE = 'http://localhost:5000/api';
-
 export default function App() {
+  const [session, setSession] = useState(null);
+  const [authChecking, setAuthChecking] = useState(isSupabaseConfigured);
   const [activeRole, setActiveRole] = useState('Owner'); // 'Owner', 'Coordinator', or 'Karigar_<karigar_id>'
   const [activeTab, setActiveTab] = useState('dashboard');
   const [karigars, setKarigars] = useState([]);
   const [stockItems, setStockItems] = useState([]);
   const [designs, setDesigns] = useState([]);
   const [parties, setParties] = useState([]);
+
+  // Check Supabase Auth Session
+  useEffect(() => {
+    if (isSupabaseConfigured) {
+      supabase.auth.getSession().then(({ data: { session } }) => {
+        setSession(session);
+        setAuthChecking(false);
+      });
+
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+        setSession(session);
+        setAuthChecking(false);
+      });
+
+      return () => subscription.unsubscribe();
+    } else {
+      setAuthChecking(false);
+    }
+  }, []);
 
   const fetchAllMasterData = async () => {
     try {
@@ -42,17 +62,6 @@ export default function App() {
           setDesigns(formatted);
         }
         if (resParties.data) setParties(resParties.data);
-      } else {
-        const [resKarigars, resStock, resDesigns, resParties] = await Promise.all([
-          fetch(`${API_BASE}/karigars`),
-          fetch(`${API_BASE}/stock`),
-          fetch(`${API_BASE}/designs`),
-          fetch(`${API_BASE}/parties`)
-        ]);
-        setKarigars(await resKarigars.json());
-        setStockItems(await resStock.json());
-        setDesigns(await resDesigns.json());
-        setParties(await resParties.json());
       }
     } catch (err) {
       console.error('Error fetching master data:', err);
@@ -61,11 +70,34 @@ export default function App() {
 
   useEffect(() => {
     fetchAllMasterData();
-  }, []);
+  }, [session]);
+
+  const handleLogout = async () => {
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut();
+    }
+    setSession(null);
+  };
+
+  if (authChecking) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#0f172a', color: 'white' }}>
+        <div style={{ textAlign: 'center' }}>
+          <Scissors size={40} className="spinning" color="#818cf8" style={{ marginBottom: '1rem' }} />
+          <h3>Connecting to EthnicWear OS...</h3>
+        </div>
+      </div>
+    );
+  }
+
+  // Render Login screen if Supabase configured and user not authenticated
+  if (isSupabaseConfigured && !session) {
+    return <AuthLogin onLoginSuccess={() => fetchAllMasterData()} />;
+  }
 
   const isKarigar = activeRole.startsWith('Karigar_');
   const activeKarigarId = isKarigar ? parseInt(activeRole.split('Karigar_')[1]) : null;
-  const activeKarigarObj = isKarigar ? karigars.find(k => k.karigar_id === activeKarigarId) || { id: activeKarigarId, name: 'Karigar' } : null;
+  const activeKarigarObj = isKarigar ? karigars.find(k => k.karigar_id === activeKarigarId) || { karigar_id: activeKarigarId, name: 'Karigar' } : null;
 
   return (
     <div className="app-container">
@@ -78,34 +110,47 @@ export default function App() {
           <div>
             <h1 className="navbar-title">EthnicWear OS</h1>
             <span className="navbar-subtitle">
-              {isSupabaseConfigured ? '⚡ Connected to Supabase Cloud' : '💻 Local Operational Mode'}
+              {isSupabaseConfigured ? '⚡ Supabase Cloud ERP Live' : '💻 Local Operational Mode'}
             </span>
           </div>
         </div>
 
-        {/* Dynamic Role Switcher */}
-        <div className="role-switcher">
-          <UserCheck size={16} color="#a5b4fc" />
-          <span style={{ fontSize: '0.75rem', color: '#a5b4fc', textTransform: 'uppercase', fontWeight: '700' }}>Active Role:</span>
-          <select value={activeRole} onChange={(e) => {
-            const role = e.target.value;
-            setActiveRole(role);
-            if (role.startsWith('Karigar_')) {
-              setActiveTab('karigar');
-            } else if (role === 'Coordinator' && activeTab === 'dashboard') {
-              setActiveTab('orders');
-            } else if (role === 'Owner') {
-              setActiveTab('dashboard');
-            }
-          }}>
-            <option value="Owner">👑 Owner (Admin)</option>
-            <option value="Coordinator">📋 Coordinator</option>
-            {karigars.map(k => (
-              <option key={k.karigar_id} value={`Karigar_${k.karigar_id}`}>
-                🧵 Karigar: {k.name}
-              </option>
-            ))}
-          </select>
+        {/* Dynamic Role Switcher & User Profile */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div className="role-switcher">
+            <UserCheck size={16} color="#a5b4fc" />
+            <span style={{ fontSize: '0.75rem', color: '#a5b4fc', textTransform: 'uppercase', fontWeight: '700' }}>Active Role:</span>
+            <select value={activeRole} onChange={(e) => {
+              const role = e.target.value;
+              setActiveRole(role);
+              if (role.startsWith('Karigar_')) {
+                setActiveTab('karigar');
+              } else if (role === 'Coordinator' && activeTab === 'dashboard') {
+                setActiveTab('orders');
+              } else if (role === 'Owner') {
+                setActiveTab('dashboard');
+              }
+            }}>
+              <option value="Owner">👑 Owner (Admin)</option>
+              <option value="Coordinator">📋 Coordinator</option>
+              {karigars.map(k => (
+                <option key={k.karigar_id} value={`Karigar_${k.karigar_id}`}>
+                  🧵 Karigar: {k.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {isSupabaseConfigured && session && (
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={handleLogout}
+              style={{ background: 'rgba(255,255,255,0.15)', border: 'none', color: 'white' }}
+              title="Sign Out"
+            >
+              <LogOut size={16} /> Log Out
+            </button>
+          )}
         </div>
       </header>
 
@@ -162,18 +207,17 @@ export default function App() {
       <main className="main-content">
         {isKarigar ? (
           <KarigarInterface
-            API_BASE={API_BASE}
             karigarId={activeKarigarObj.karigar_id || activeKarigarId}
             karigarName={activeKarigarObj.name}
           />
         ) : (
           <>
-            {activeTab === 'dashboard' && <OwnerDashboard API_BASE={API_BASE} />}
-            {activeTab === 'karigars' && <KarigarManager API_BASE={API_BASE} karigars={karigars} onKarigarsUpdate={fetchAllMasterData} />}
-            {activeTab === 'designs' && <DesignMaster API_BASE={API_BASE} karigars={karigars} stockItems={stockItems} />}
-            {activeTab === 'stock' && <StockItems API_BASE={API_BASE} onStockUpdate={setStockItems} />}
-            {activeTab === 'orders' && <OrderManagement API_BASE={API_BASE} designs={designs} parties={parties} karigars={karigars} />}
-            {activeTab === 'qc' && <QCAndDispatch API_BASE={API_BASE} />}
+            {activeTab === 'dashboard' && <OwnerDashboard />}
+            {activeTab === 'karigars' && <KarigarManager karigars={karigars} onKarigarsUpdate={fetchAllMasterData} />}
+            {activeTab === 'designs' && <DesignMaster karigars={karigars} stockItems={stockItems} />}
+            {activeTab === 'stock' && <StockItems onStockUpdate={setStockItems} />}
+            {activeTab === 'orders' && <OrderManagement designs={designs} parties={parties} karigars={karigars} />}
+            {activeTab === 'qc' && <QCAndDispatch />}
           </>
         )}
       </main>
