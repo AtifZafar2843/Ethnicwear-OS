@@ -54,6 +54,14 @@ app.post('/api/karigars', (req, res) => {
   res.json(newKarigar);
 });
 
+app.delete('/api/karigars/:id', (req, res) => {
+  const karigarId = parseInt(req.params.id);
+  const data = getData();
+  data.karigars = data.karigars.filter(k => k.karigar_id !== karigarId);
+  saveData();
+  res.json({ message: 'Karigar deleted successfully' });
+});
+
 app.get('/api/parties', (req, res) => {
   const data = getData();
   res.json(data.parties);

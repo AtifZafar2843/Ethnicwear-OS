@@ -1,34 +1,29 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, Layers, Package, ShoppingBag, Scissors, ShieldCheck, UserCheck, Database } from 'lucide-react';
+import { LayoutDashboard, Layers, Package, ShoppingBag, Scissors, ShieldCheck, UserCheck, Users } from 'lucide-react';
 import OwnerDashboard from './components/OwnerDashboard';
 import DesignMaster from './components/DesignMaster';
 import StockItems from './components/StockItems';
 import OrderManagement from './components/OrderManagement';
 import KarigarInterface from './components/KarigarInterface';
 import QCAndDispatch from './components/QCAndDispatch';
+import KarigarManager from './components/KarigarManager';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
 const API_BASE = 'http://localhost:5000/api';
 
 export default function App() {
-  const [activeRole, setActiveRole] = useState('Owner'); // Owner, Coordinator, Karigar_Vibhor, Karigar_Rashid, Karigar_Mirdul
+  const [activeRole, setActiveRole] = useState('Owner'); // 'Owner', 'Coordinator', or 'Karigar_<karigar_id>'
   const [activeTab, setActiveTab] = useState('dashboard');
   const [karigars, setKarigars] = useState([]);
   const [stockItems, setStockItems] = useState([]);
   const [designs, setDesigns] = useState([]);
   const [parties, setParties] = useState([]);
 
-  const karigarRoleMap = {
-    'Karigar_Vibhor': { id: 1, name: 'Vibhor' },
-    'Karigar_Rashid': { id: 2, name: 'Rashid' },
-    'Karigar_Mirdul': { id: 3, name: 'Mirdul' }
-  };
-
   const fetchAllMasterData = async () => {
     try {
       if (isSupabaseConfigured) {
         const [resKarigars, resStock, resDesigns, resParties] = await Promise.all([
-          supabase.from('karigars').select('*'),
+          supabase.from('karigars').select('*').order('karigar_id'),
           supabase.from('stock_items').select('*').order('name'),
           supabase.from('designs').select('*, design_items(*, karigars(name))').order('design_id', { ascending: false }),
           supabase.from('parties').select('*').order('name')
@@ -68,8 +63,9 @@ export default function App() {
     fetchAllMasterData();
   }, []);
 
-  const isKarigar = activeRole.startsWith('Karigar');
-  const activeKarigarObj = karigarRoleMap[activeRole];
+  const isKarigar = activeRole.startsWith('Karigar_');
+  const activeKarigarId = isKarigar ? parseInt(activeRole.split('Karigar_')[1]) : null;
+  const activeKarigarObj = isKarigar ? karigars.find(k => k.karigar_id === activeKarigarId) || { id: activeKarigarId, name: 'Karigar' } : null;
 
   return (
     <div className="app-container">
@@ -82,19 +78,19 @@ export default function App() {
           <div>
             <h1 className="navbar-title">EthnicWear OS</h1>
             <span className="navbar-subtitle">
-              {isSupabaseConfigured ? '⚡ Connected to Supabase Cloud' : '💻 Local Development Mode'}
+              {isSupabaseConfigured ? '⚡ Connected to Supabase Cloud' : '💻 Local Operational Mode'}
             </span>
           </div>
         </div>
 
-        {/* Role Switcher */}
+        {/* Dynamic Role Switcher */}
         <div className="role-switcher">
           <UserCheck size={16} color="#a5b4fc" />
           <span style={{ fontSize: '0.75rem', color: '#a5b4fc', textTransform: 'uppercase', fontWeight: '700' }}>Active Role:</span>
           <select value={activeRole} onChange={(e) => {
             const role = e.target.value;
             setActiveRole(role);
-            if (role.startsWith('Karigar')) {
+            if (role.startsWith('Karigar_')) {
               setActiveTab('karigar');
             } else if (role === 'Coordinator' && activeTab === 'dashboard') {
               setActiveTab('orders');
@@ -104,9 +100,11 @@ export default function App() {
           }}>
             <option value="Owner">👑 Owner (Admin)</option>
             <option value="Coordinator">📋 Coordinator</option>
-            <option value="Karigar_Vibhor">🧵 Karigar: Vibhor</option>
-            <option value="Karigar_Rashid">🧵 Karigar: Rashid</option>
-            <option value="Karigar_Mirdul">🧵 Karigar: Mirdul</option>
+            {karigars.map(k => (
+              <option key={k.karigar_id} value={`Karigar_${k.karigar_id}`}>
+                🧵 Karigar: {k.name}
+              </option>
+            ))}
           </select>
         </div>
       </header>
@@ -122,6 +120,13 @@ export default function App() {
               <LayoutDashboard size={18} /> Owner Dashboard
             </button>
           )}
+
+          <button
+            className={`tab-btn ${activeTab === 'karigars' ? 'active' : ''}`}
+            onClick={() => { setActiveTab('karigars'); fetchAllMasterData(); }}
+          >
+            <Users size={18} /> Karigars & Team
+          </button>
 
           <button
             className={`tab-btn ${activeTab === 'designs' ? 'active' : ''}`}
@@ -158,12 +163,13 @@ export default function App() {
         {isKarigar ? (
           <KarigarInterface
             API_BASE={API_BASE}
-            karigarId={activeKarigarObj.id}
+            karigarId={activeKarigarObj.karigar_id || activeKarigarId}
             karigarName={activeKarigarObj.name}
           />
         ) : (
           <>
             {activeTab === 'dashboard' && <OwnerDashboard API_BASE={API_BASE} />}
+            {activeTab === 'karigars' && <KarigarManager API_BASE={API_BASE} karigars={karigars} onKarigarsUpdate={fetchAllMasterData} />}
             {activeTab === 'designs' && <DesignMaster API_BASE={API_BASE} karigars={karigars} stockItems={stockItems} />}
             {activeTab === 'stock' && <StockItems API_BASE={API_BASE} onStockUpdate={setStockItems} />}
             {activeTab === 'orders' && <OrderManagement API_BASE={API_BASE} designs={designs} parties={parties} karigars={karigars} />}
