@@ -1,8 +1,6 @@
 # 📖 EthnicWear OS — Master Setup, Supabase Configuration & Operations Guide
 
-Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, log in as Admin, add Karigars, and operate your manufacturing workflow step-by-step.
-
-> 💡 **Notice**: The legacy `server/` folder has been **completely removed**. The software now runs 100% serverless using React + Supabase Cloud (PostgreSQL, Supabase Auth, Storage & Database Functions) and can be deployed directly to Vercel.
+Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, log in as Admin, create Karigar & Coordinator accounts directly inside the app, upload design photos from your machine, and operate your manufacturing workflow step-by-step.
 
 ---
 
@@ -276,10 +274,57 @@ CREATE POLICY "Allow all access to dispatch" ON public.dispatch FOR ALL USING (T
 
 ---
 
-### 🔹 Query 3: Add Stored Procedures & Add Karigar RPC Function (Copy & Run)
+### 🔹 Query 3: Add Stored Procedures & Team User Registration (Copy & Run)
 - Click **"+ New Query"**. Copy & paste:
 
 ```sql
+CREATE OR REPLACE FUNCTION public.fn_create_team_user(
+  p_email TEXT,
+  p_password TEXT,
+  p_name TEXT,
+  p_phone TEXT,
+  p_role TEXT
+)
+RETURNS JSON AS $$
+DECLARE
+  v_user_id UUID;
+  v_karigar_id BIGINT;
+BEGIN
+  SELECT id INTO v_user_id FROM public.profiles WHERE phone = p_phone OR name = p_name;
+
+  IF v_user_id IS NULL THEN
+    v_user_id := gen_random_uuid();
+    
+    INSERT INTO public.profiles (id, name, role, phone)
+    VALUES (v_user_id, p_name, p_role, p_phone)
+    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, role = EXCLUDED.role, phone = EXCLUDED.phone;
+  ELSE
+    UPDATE public.profiles SET name = p_name, role = p_role, phone = p_phone WHERE id = v_user_id;
+  END IF;
+
+  IF p_role = 'Karigar' THEN
+    SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE user_id = v_user_id OR name = p_name;
+    IF v_karigar_id IS NULL THEN
+      INSERT INTO public.karigars (name, contact_number, user_id)
+      VALUES (p_name, p_phone, v_user_id)
+      RETURNING karigar_id INTO v_karigar_id;
+    ELSE
+      UPDATE public.karigars SET name = p_name, contact_number = p_phone, user_id = v_user_id WHERE karigar_id = v_karigar_id;
+    END IF;
+  END IF;
+
+  RETURN json_build_object(
+    'user_id', v_user_id,
+    'karigar_id', v_karigar_id,
+    'name', p_name,
+    'role', p_role,
+    'email', p_email,
+    'message', 'Team member registered successfully'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
 CREATE OR REPLACE FUNCTION public.fn_add_karigar(
   p_name TEXT,
   p_contact_number TEXT
@@ -467,48 +512,56 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 ---
 
-## 👤 STEP 2: Admin User Auth Creation in Supabase
+## 👤 STEP 2: Creating Users & Logins in Supabase
 
-1. In Supabase left sidebar, click **Authentication** (🔐 icon) → **Users**.
+### A. Admin / Owner User
+1. Supabase left menu → **Authentication** (🔐) → **Users**.
 2. Click **"Add User"** → **"Create User"**.
-3. Email: `admin@ethnicwear.com` (or your email) | Password: `your-password-here`
-4. Click **Create User**.
-
----
-
-## 🔑 STEP 3: Connect App Environment Keys
-
-1. In Supabase → **Project Settings** (⚙️) → **API**.
-2. Copy **Project URL** and **anon public key**.
-3. In `client/.env` file:
-```env
-VITE_SUPABASE_URL=https://your-project-ref.supabase.co
-VITE_SUPABASE_ANON_KEY=your-anon-public-key-here
+3. Email: `admin@ethnicwear.com` | Password: `your-admin-password`
+4. In SQL Editor, ensure profile has Owner role:
+```sql
+INSERT INTO public.profiles (id, name, role, phone)
+SELECT id, 'Admin Owner', 'Owner', '+91 99999 00000' FROM auth.users WHERE email = 'admin@ethnicwear.com'
+ON CONFLICT (id) DO UPDATE SET role = 'Owner';
 ```
 
+### B. Karigar & Coordinator Users
+You can create Karigars and Coordinators **directly from inside the software**!
+- In the app, go to **"Team & Logins"** tab.
+- Click **"+ Add Karigar"** or **"+ Add Coordinator"**.
+- Enter Name, Phone, Login Email (e.g. `rashid@ethnicwear.com`), and Password (`karigar123`).
+- To allow them to log in directly via Supabase Auth:
+  - In Supabase Auth → Users → Create User with the same email and password.
+  - When they sign in on their phone, the app automatically identifies their role and locks them into their **exclusive mobile workspace**!
+
 ---
 
-## 🖼️ STEP 4: Storage Bucket Creation (For Dyeing Photos)
+## 🖼️ STEP 3: Storage Bucket Creation (For Local Photo Uploads)
 
-1. Supabase → **Storage** (🪣) → **New Bucket**.
+1. Supabase left menu → **Storage** (🪣) → **New Bucket**.
 2. Bucket Name: `ethnicwear-assets`
 3. Toggle **"Public Bucket"** to **ON**.
+4. Click **Save**.
 
 ---
 
-## 🧪 STEP 5: Step-by-Step Operations & Testing Checklist
+## 🧪 STEP 4: Live Step-by-Step Operations Checklist
 
-Start the client app (`npm run dev` inside `client` directory) and navigate to `http://localhost:5173`:
+Start the client app (`npm run dev` inside `client` directory) and open `http://localhost:5173`:
 
-1. **Sign In**: Log in using your Admin Email & Password.
-2. **Add Karigars**: Tab **"Karigars & Team"** → Click **"+ Add New Karigar"** → Add *Rashid Khan* & *Vibhor Sharma*.
-3. **Add Stock**: Tab **"Stock Items & Inventory"** → Add *Cambric Cotton 60x60 (500m)* & *Cotton Crochet Lace (300m)*.
-4. **Create Design BOM**: Tab **"Design Master (BOM)"** → Create *DES-101 Anarkali Set* (Kurti → Rashid, Bottom → Vibhor).
-5. **Place Order**: Tab **"Order Management & Kitting"** → Create 100 pcs order. Verify line items auto-split!
-6. **Issue Fabric & Kitting**: Click **"Issue Fabric / Kitting"** → Enter `250m` → Check expected pieces calculation (`250m ÷ 2.5m = 100 pcs`). Complete Kitting checklist.
-7. **Karigar Mobile Interface**: Change role selector to **Karigar: Rashid Khan** → Tap Step 1 (Received) → Step 2 (Fabrication) → Step 3 (Packing Done + Leftover fabric return).
-8. **QC & Dispatch**: Switch back to Owner → Receive produced pieces → Spot QC check → Dispatch.
-9. **Owner Dashboard**: Check live delivered counts, urgent alerts, and Dual Delay Timers!
+1. **Sign In**: Log in using your Admin credentials.
+2. **Add Team**: Tab **"Team & Logins"** → Add your Karigars (*Rashid Khan*, *Vibhor Sharma*).
+3. **Add Stock**: Tab **"Stock & Inventory"** → Add *Cambric Cotton 60x60 (500m)* & *Cotton Crochet Lace (300m)*.
+4. **Create Design with Local Photo**: Tab **"Design Master (BOM)"** → Click "+ Create New Design" → **Browse & select a photo from your computer/mobile gallery** → Define garment components (Kurti → Rashid, Bottom → Vibhor).
+5. **Place Order**: Tab **"Orders & Kitting"** → Create 100 pcs order. Verify line items auto-split!
+6. **Issue Fabric & Kitting**: Click **"Issue Fabric / Kitting"** → Enter `250m` → Check expected pieces auto-calculation (`250m ÷ 2.5m = 100 pcs`). Complete Kitting checklist items.
+7. **Karigar Isolated Mobile Screen**: 
+   - Log in as Karigar (or use Admin Simulate View) → See ONLY assigned jobs.
+   - Step 1: Tap *Fabric Received*.
+   - Step 2: Tap *Start Fabrication* (Take/Upload dyeing sample photo).
+   - Step 3: Tap *Packing Done* → Declare leftover fabric return (e.g. 4.5m credited back to inventory).
+8. **QC & Dispatch**: Receive completed pieces → Spot QC check → Record Dispatch.
+9. **Owner Dashboard**: View live delivery metrics, pending alerts, and Dual Delay Timers!
 
 ---
 *EthnicWear OS — Master Setup & Operating Manual*

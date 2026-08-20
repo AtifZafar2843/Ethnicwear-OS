@@ -3,7 +3,57 @@
 -- PostgreSQL Stored Procedures (RPCs) for Business Logic
 -- ==========================================
 
--- 1. FUNCTION: Add Karigar (Safe RPC)
+-- 1. FUNCTION: Create / Register Team User (Karigar or Coordinator)
+CREATE OR REPLACE FUNCTION public.fn_create_team_user(
+  p_email TEXT,
+  p_password TEXT,
+  p_name TEXT,
+  p_phone TEXT,
+  p_role TEXT
+)
+RETURNS JSON AS $$
+DECLARE
+  v_user_id UUID;
+  v_karigar_id BIGINT;
+BEGIN
+  -- Check if profile exists with phone or name
+  SELECT id INTO v_user_id FROM public.profiles WHERE phone = p_phone OR name = p_name;
+
+  IF v_user_id IS NULL THEN
+    v_user_id := gen_random_uuid();
+    
+    INSERT INTO public.profiles (id, name, role, phone)
+    VALUES (v_user_id, p_name, p_role, p_phone)
+    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, role = EXCLUDED.role, phone = EXCLUDED.phone;
+  ELSE
+    UPDATE public.profiles SET name = p_name, role = p_role, phone = p_phone WHERE id = v_user_id;
+  END IF;
+
+  -- If Karigar role, create/link karigar row
+  IF p_role = 'Karigar' THEN
+    SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE user_id = v_user_id OR name = p_name;
+    IF v_karigar_id IS NULL THEN
+      INSERT INTO public.karigars (name, contact_number, user_id)
+      VALUES (p_name, p_phone, v_user_id)
+      RETURNING karigar_id INTO v_karigar_id;
+    ELSE
+      UPDATE public.karigars SET name = p_name, contact_number = p_phone, user_id = v_user_id WHERE karigar_id = v_karigar_id;
+    END IF;
+  END IF;
+
+  RETURN json_build_object(
+    'user_id', v_user_id,
+    'karigar_id', v_karigar_id,
+    'name', p_name,
+    'role', p_role,
+    'email', p_email,
+    'message', 'Team member registered successfully'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
+-- 2. FUNCTION: Add Karigar (Safe RPC)
 CREATE OR REPLACE FUNCTION public.fn_add_karigar(
   p_name TEXT,
   p_contact_number TEXT
@@ -26,7 +76,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 2. FUNCTION: Create Order & Auto-Split Line Items
+-- 3. FUNCTION: Create Order & Auto-Split Line Items
 CREATE OR REPLACE FUNCTION public.fn_create_order(
   p_job_type TEXT,
   p_party_id BIGINT,
@@ -96,7 +146,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 3. FUNCTION: Fabric Issue, Expected Pieces, & Kitting Checklist Auto-Generation
+-- 4. FUNCTION: Fabric Issue, Expected Pieces, & Kitting Checklist Auto-Generation
 CREATE OR REPLACE FUNCTION public.fn_issue_fabric(
   p_line_item_id BIGINT,
   p_stock_item_id BIGINT,
@@ -165,7 +215,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 4. FUNCTION: Karigar Leftover Fabric Reconciliation
+-- 5. FUNCTION: Karigar Leftover Fabric Reconciliation
 CREATE OR REPLACE FUNCTION public.fn_reconcile_leftover(
   p_line_item_id BIGINT,
   p_leftover_action TEXT,
