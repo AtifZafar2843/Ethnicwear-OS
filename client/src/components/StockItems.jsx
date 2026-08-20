@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Package, Plus, Truck, AlertTriangle, CheckCircle, ArrowDownRight } from 'lucide-react';
+import { Package, Plus, Truck, AlertTriangle, CheckCircle, ArrowDownRight, Trash2 } from 'lucide-react';
+import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
-export default function StockItems({ API_BASE, onStockUpdate }) {
+export default function StockItems({ onStockUpdate }) {
   const [stockItems, setStockItems] = useState([]);
   const [inwardHistory, setInwardHistory] = useState([]);
   const [procurementList, setProcurementList] = useState([]);
@@ -31,21 +32,29 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
 
   const loadAllData = async () => {
     try {
-      const [resStock, resInward, resProc] = await Promise.all([
-        fetch(`${API_BASE}/stock`),
-        fetch(`${API_BASE}/stock/inward`),
-        fetch(`${API_BASE}/stock/procurement`)
-      ]);
+      if (isSupabaseConfigured) {
+        const [resStock, resInward, resProc] = await Promise.all([
+          supabase.from('stock_items').select('*').order('name'),
+          supabase.from('fabric_inward').select('*, stock_items(name)').order('inward_id', { ascending: false }),
+          supabase.from('fabric_procurement').select('*, stock_items(name)').order('procurement_id', { ascending: false })
+        ]);
 
-      const dataStock = await resStock.json();
-      const dataInward = await resInward.json();
-      const dataProc = await resProc.json();
+        const dataStock = resStock.data || [];
+        const dataInward = (resInward.data || []).map(i => ({
+          ...i,
+          stock_item_name: i.stock_items ? i.stock_items.name : 'Unknown'
+        }));
+        const dataProc = (resProc.data || []).map(p => ({
+          ...p,
+          stock_item_name: p.stock_items ? p.stock_items.name : 'Unknown'
+        }));
 
-      setStockItems(dataStock);
-      setInwardHistory(dataInward);
-      setProcurementList(dataProc);
+        setStockItems(dataStock);
+        setInwardHistory(dataInward);
+        setProcurementList(dataProc);
 
-      if (onStockUpdate) onStockUpdate(dataStock);
+        if (onStockUpdate) onStockUpdate(dataStock);
+      }
     } catch (err) {
       console.error('Error loading stock data:', err);
     }
@@ -62,20 +71,25 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/stock`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newItemName, unit: newItemUnit, current_balance: newItemBalance })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create stock item');
+      if (isSupabaseConfigured) {
+        const { error: sbErr } = await supabase
+          .from('stock_items')
+          .insert([
+            {
+              name: newItemName.trim(),
+              unit: newItemUnit,
+              current_balance: parseFloat(newItemBalance) || 0
+            }
+          ]);
+        if (sbErr) throw sbErr;
+      }
 
       setShowItemModal(false);
       setNewItemName('');
       setNewItemBalance('');
       loadAllData();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to create stock item');
     } finally {
       setLoading(false);
     }
@@ -88,13 +102,33 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/stock/inward`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stock_item_id: inwardStockId, quantity: inwardQty, supplier: inwardSupplier, cost: inwardCost })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to record inward');
+      if (isSupabaseConfigured) {
+        const stockId = parseInt(inwardStockId);
+        const qty = parseFloat(inwardQty);
+
+        // 1. Record inward history
+        const { error: inErr } = await supabase
+          .from('fabric_inward')
+          .insert([
+            {
+              stock_item_id: stockId,
+              quantity: qty,
+              supplier: inwardSupplier.trim() || null,
+              cost: parseFloat(inwardCost) || 0
+            }
+          ]);
+        if (inErr) throw inErr;
+
+        // 2. Increment stock item balance
+        const currentItem = stockItems.find(s => s.stock_item_id === stockId);
+        const newBal = (parseFloat(currentItem?.current_balance) || 0) + qty;
+
+        const { error: updateErr } = await supabase
+          .from('stock_items')
+          .update({ current_balance: newBal })
+          .eq('stock_item_id', stockId);
+        if (updateErr) throw updateErr;
+      }
 
       setShowInwardModal(false);
       setInwardQty('');
@@ -102,7 +136,7 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
       setInwardCost('');
       loadAllData();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to record inward');
     } finally {
       setLoading(false);
     }
@@ -110,18 +144,27 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
 
   const handleCreateProcurement = async (e) => {
     e.preventDefault();
-    if (!procStockId || !procQty || !procExpectedDate) return setError('Item, quantity, and expected date are required');
+    if (!procStockId || !procQty || !procExpectedDate) {
+      return setError('Please fill all required procurement fields');
+    }
     setLoading(true);
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/stock/procurement`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stock_item_id: procStockId, quantity_ordered: procQty, supplier: procSupplier, expected_date: procExpectedDate })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create procurement');
+      if (isSupabaseConfigured) {
+        const { error: procErr } = await supabase
+          .from('fabric_procurement')
+          .insert([
+            {
+              stock_item_id: parseInt(procStockId),
+              quantity_ordered: parseFloat(procQty),
+              supplier: procSupplier.trim() || null,
+              expected_date: procExpectedDate,
+              status: 'Pending'
+            }
+          ]);
+        if (procErr) throw procErr;
+      }
 
       setShowProcurementModal(false);
       setProcQty('');
@@ -129,151 +172,172 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
       setProcExpectedDate('');
       loadAllData();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to create procurement order');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleMarkProcurementReceived = async (procurementId) => {
+  const handleReceiveProcurement = async (procId) => {
+    if (!window.confirm('Mark this procurement order as received and add to inventory?')) return;
     try {
-      const res = await fetch(`${API_BASE}/stock/procurement/${procurementId}/receive`, {
-        method: 'PUT'
-      });
-      if (res.ok) loadAllData();
+      if (isSupabaseConfigured) {
+        const proc = procurementList.find(p => p.procurement_id === procId);
+        if (proc) {
+          await supabase.from('fabric_procurement').update({ status: 'Received' }).eq('procurement_id', procId);
+          
+          // Record inward
+          await supabase.from('fabric_inward').insert([{
+            stock_item_id: proc.stock_item_id,
+            quantity: proc.quantity_ordered,
+            supplier: proc.supplier,
+            cost: 0
+          }]);
+
+          // Update stock balance
+          const item = stockItems.find(s => s.stock_item_id === proc.stock_item_id);
+          const newBal = (parseFloat(item?.current_balance) || 0) + parseFloat(proc.quantity_ordered);
+          await supabase.from('stock_items').update({ current_balance: newBal }).eq('stock_item_id', proc.stock_item_id);
+        }
+      }
+      loadAllData();
     } catch (err) {
-      console.error('Error receiving procurement:', err);
+      alert(`Error receiving procurement: ${err.message}`);
     }
   };
 
-  const todayStr = new Date().toISOString().split('T')[0];
-
   return (
     <div>
-      {/* Overview Header Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.95rem' }}>
-            <span>📦 Total Fabric & Trim Items</span>
-            <Package color="var(--primary)" size={20} />
-          </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: '800', color: 'var(--primary)' }}>
-            {stockItems.length}
-          </div>
-        </div>
-
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.95rem' }}>
-            <span>🚚 Active Procurements</span>
-            <Truck color="var(--accent)" size={20} />
-          </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: '800', color: 'var(--accent)' }}>
-            {procurementList.filter(p => p.status === 'Pending').length}
-          </div>
-        </div>
-      </div>
-
-      <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginBottom: '1.5rem' }}>
-        <button className="btn btn-primary" onClick={() => { setShowItemModal(true); setError(''); }}>
-          <Plus size={16} /> Add New Stock Item
-        </button>
-        <button className="btn btn-success" onClick={() => { setShowInwardModal(true); setInwardStockId(stockItems[0]?.stock_item_id || ''); setError(''); }}>
-          <ArrowDownRight size={16} /> Record Fabric Inward
-        </button>
-        <button className="btn btn-secondary" onClick={() => { setShowProcurementModal(true); setProcStockId(stockItems[0]?.stock_item_id || ''); setError(''); }}>
-          <Truck size={16} /> Order Procurement
-        </button>
-      </div>
-
-      {/* Stock Items Inventory Balance Table */}
+      {/* Header Card */}
       <div className="card">
-        <h3 className="card-title">Current Running-Balance Stock Pool</h3>
-        <div className="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>Stock Item Name</th>
-                <th>Unit</th>
-                <th>Current Balance</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {stockItems.map((item) => (
-                <tr key={item.stock_item_id}>
-                  <td style={{ fontWeight: '600' }}>{item.name}</td>
-                  <td>{item.unit}</td>
-                  <td style={{ fontSize: '1.05rem', fontWeight: '700', color: item.current_balance < 50 ? '#ef4444' : 'var(--text-main)' }}>
-                    {item.current_balance} {item.unit}
-                  </td>
-                  <td>
-                    {item.current_balance < 50 ? (
-                      <span className="badge badge-failed">Low Stock</span>
-                    ) : (
-                      <span className="badge badge-packed">In Stock</span>
-                    )}
-                  </td>
+        <div className="card-title">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Package color="var(--primary)" size={24} />
+            <span>Stock Items & Inventory Pool</span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button className="btn btn-secondary" onClick={() => { setError(''); setShowProcurementModal(true); }}>
+              <Truck size={16} /> Procure Fabric
+            </button>
+            <button className="btn btn-secondary" onClick={() => { setError(''); setShowInwardModal(true); }}>
+              <ArrowDownRight size={16} /> Record Inward
+            </button>
+            <button className="btn btn-primary" onClick={() => { setError(''); setShowItemModal(true); }}>
+              <Plus size={16} /> Add New Stock Item
+            </button>
+          </div>
+        </div>
+        <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
+          Centralized fabric and trim inventory pool. Issuing fabric decreases current balance; returning leftover rolls from packing credits the balance automatically.
+        </p>
+      </div>
+
+      {/* Stock Items Grid */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
+        {stockItems.length === 0 ? (
+          <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2.5rem 1rem' }}>
+            <Package size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
+            <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Stock Items Added Yet</h3>
+            <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1rem' }}>
+              Add fabrics (Cambric Cotton, Rayon) and trims (Laces, Buttons) to manage inventory.
+            </p>
+            <button className="btn btn-primary" onClick={() => setShowItemModal(true)}>
+              <Plus size={16} /> Add First Stock Item
+            </button>
+          </div>
+        ) : (
+          stockItems.map((item) => {
+            const isLowStock = parseFloat(item.current_balance) < 50;
+            return (
+              <div key={item.stock_item_id} className="card" style={{ marginBottom: 0 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.5rem' }}>
+                  <h3 style={{ fontSize: '1rem', fontWeight: '700' }}>{item.name}</h3>
+                  <span className={`badge ${isLowStock ? 'badge-failed' : 'badge-packed'}`}>
+                    {isLowStock ? 'Low Stock' : 'In Stock'}
+                  </span>
+                </div>
+                <div style={{ fontSize: '1.75rem', fontWeight: '800', color: isLowStock ? '#ef4444' : 'var(--text-main)', marginTop: '0.5rem' }}>
+                  {item.current_balance} <span style={{ fontSize: '0.9rem', fontWeight: '500', color: 'var(--text-muted)' }}>{item.unit}</span>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Procurement Orders */}
+      <div className="card">
+        <h3 className="card-title">Pending Fabric Procurement Orders</h3>
+        {procurementList.filter(p => p.status === 'Pending').length === 0 ? (
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>No pending procurement orders.</p>
+        ) : (
+          <div className="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th>Stock Item</th>
+                  <th>Quantity Ordered</th>
+                  <th>Supplier</th>
+                  <th>Expected Arrival</th>
+                  <th>Status</th>
+                  <th>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Fabric Procurement Tracking */}
-      <div className="card">
-        <h3 className="card-title">Fabric Procurement Orders</h3>
-        <div className="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>Item</th>
-                <th>Ordered Qty</th>
-                <th>Supplier</th>
-                <th>Expected Date</th>
-                <th>Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {procurementList.map((proc) => {
-                const isOverdue = proc.status === 'Pending' && proc.expected_date < todayStr;
-                return (
-                  <tr key={proc.procurement_id} style={{ background: isOverdue ? '#fff1f2' : 'inherit' }}>
-                    <td style={{ fontWeight: '600' }}>{proc.stock_item_name}</td>
-                    <td>{proc.quantity_ordered} {proc.unit}</td>
+              </thead>
+              <tbody>
+                {procurementList.filter(p => p.status === 'Pending').map((proc) => (
+                  <tr key={proc.procurement_id}>
+                    <td style={{ fontWeight: '700' }}>{proc.stock_item_name}</td>
+                    <td>{proc.quantity_ordered} meters</td>
                     <td>{proc.supplier || 'N/A'}</td>
+                    <td>{proc.expected_date}</td>
+                    <td><span className="badge badge-pending">Pending</span></td>
                     <td>
-                      {proc.expected_date}
-                      {isOverdue && (
-                        <div style={{ color: '#b91c1c', fontSize: '0.75rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
-                          <AlertTriangle size={12} /> OVERDUE ALERT
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      {proc.status === 'Received' ? (
-                        <span className="badge badge-packed">Received</span>
-                      ) : (
-                        <span className="badge badge-pending">Pending</span>
-                      )}
-                    </td>
-                    <td>
-                      {proc.status === 'Pending' && (
-                        <button className="btn btn-success btn-sm" onClick={() => handleMarkProcurementReceived(proc.procurement_id)}>
-                          <CheckCircle size={12} /> Mark Received
-                        </button>
-                      )}
+                      <button className="btn btn-success btn-sm" onClick={() => handleReceiveProcurement(proc.procurement_id)}>
+                        <CheckCircle size={14} /> Receive Inward
+                      </button>
                     </td>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
-      {/* Modals */}
+      {/* Inward History */}
+      <div className="card">
+        <h3 className="card-title">Recent Fabric Inward Transactions</h3>
+        {inwardHistory.length === 0 ? (
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>No inward transactions recorded yet.</p>
+        ) : (
+          <div className="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Stock Item</th>
+                  <th>Quantity Received</th>
+                  <th>Supplier</th>
+                  <th>Total Cost (₹)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {inwardHistory.slice(0, 10).map((inw) => (
+                  <tr key={inw.inward_id}>
+                    <td>{inw.date_received}</td>
+                    <td style={{ fontWeight: '700' }}>{inw.stock_item_name}</td>
+                    <td style={{ color: '#10b981', fontWeight: '700' }}>+{inw.quantity}</td>
+                    <td>{inw.supplier || 'Store Inward'}</td>
+                    <td>₹{inw.cost || 0}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Add Stock Item Modal */}
       {showItemModal && (
         <div className="modal-overlay">
           <div className="modal-card">
@@ -281,104 +345,108 @@ export default function StockItems({ API_BASE, onStockUpdate }) {
               <h3 className="modal-title">Add New Stock Item</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowItemModal(false)}>✕</button>
             </div>
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
+            {error && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem' }}>{error}</div>}
             <form onSubmit={handleCreateStockItem}>
               <div className="form-group">
-                <label className="form-label">Stock Item Name *</label>
-                <input type="text" className="form-input" placeholder="e.g. Mulberry Silk, Gold Zari Lace..." value={newItemName} onChange={(e) => setNewItemName(e.target.value)} required />
+                <label className="form-label">Item Name *</label>
+                <input type="text" className="form-input" placeholder="e.g. Cambric Cotton 60x60, Rayon 14KG" value={newItemName} onChange={(e) => setNewItemName(e.target.value)} required />
               </div>
               <div className="form-row">
                 <div className="form-group">
-                  <label className="form-label">Unit *</label>
+                  <label className="form-label">Measurement Unit *</label>
                   <select className="form-select" value={newItemUnit} onChange={(e) => setNewItemUnit(e.target.value)}>
-                    <option value="meter">Meter</option>
-                    <option value="pcs">Pieces (Pcs)</option>
+                    <option value="meter">Meters (Fabrics / Laces)</option>
+                    <option value="pcs">Pieces (Buttons / Trims)</option>
                   </select>
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Initial Balance</label>
-                  <input type="number" className="form-input" placeholder="0" value={newItemBalance} onChange={(e) => setNewItemBalance(e.target.value)} />
+                  <label className="form-label">Opening Stock Balance</label>
+                  <input type="number" step="0.01" className="form-input" placeholder="e.g. 500" value={newItemBalance} onChange={(e) => setNewItemBalance(e.target.value)} />
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowItemModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={loading}>Create Stock Item</button>
+                <button type="submit" className="btn btn-primary" disabled={loading}>{loading ? 'Saving...' : 'Create Stock Item'}</button>
               </div>
             </form>
           </div>
         </div>
       )}
 
+      {/* Record Inward Modal */}
       {showInwardModal && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Record Fabric Inward Entry</h3>
+              <h3 className="modal-title">Record Fabric Inward (Store Receive)</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowInwardModal(false)}>✕</button>
             </div>
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
+            {error && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem' }}>{error}</div>}
             <form onSubmit={handleRecordInward}>
               <div className="form-group">
                 <label className="form-label">Select Stock Item *</label>
                 <select className="form-select" value={inwardStockId} onChange={(e) => setInwardStockId(e.target.value)} required>
-                  {stockItems.map(s => (
-                    <option key={s.stock_item_id} value={s.stock_item_id}>{s.name} ({s.unit})</option>
-                  ))}
+                  <option value="">-- Choose Stock Item --</option>
+                  {stockItems.map(s => <option key={s.stock_item_id} value={s.stock_item_id}>{s.name} (Current: {s.current_balance} {s.unit})</option>)}
                 </select>
               </div>
               <div className="form-row">
                 <div className="form-group">
-                  <label className="form-label">Inward Quantity *</label>
-                  <input type="number" step="0.1" className="form-input" placeholder="Quantity received" value={inwardQty} onChange={(e) => setInwardQty(e.target.value)} required />
+                  <label className="form-label">Quantity Received *</label>
+                  <input type="number" step="0.01" className="form-input" placeholder="e.g. 200" value={inwardQty} onChange={(e) => setInwardQty(e.target.value)} required />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Supplier Name</label>
-                  <input type="text" className="form-input" placeholder="Supplier / Weaver" value={inwardSupplier} onChange={(e) => setInwardSupplier(e.target.value)} />
+                  <label className="form-label">Total Cost (₹)</label>
+                  <input type="number" step="0.01" className="form-input" placeholder="e.g. 15000" value={inwardCost} onChange={(e) => setInwardCost(e.target.value)} />
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div className="form-group">
+                <label className="form-label">Supplier / Mill</label>
+                <input type="text" className="form-input" placeholder="e.g. Surat Textiles Mills" value={inwardSupplier} onChange={(e) => setInwardSupplier(e.target.value)} />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowInwardModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-success" disabled={loading}>Add to Stock</button>
+                <button type="submit" className="btn btn-primary" disabled={loading}>{loading ? 'Recording...' : 'Add to Stock Balance'}</button>
               </div>
             </form>
           </div>
         </div>
       )}
 
+      {/* Fabric Procurement Modal */}
       {showProcurementModal && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Order Fabric Procurement</h3>
+              <h3 className="modal-title">Create Fabric Procurement Order</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowProcurementModal(false)}>✕</button>
             </div>
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
+            {error && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem' }}>{error}</div>}
             <form onSubmit={handleCreateProcurement}>
               <div className="form-group">
-                <label className="form-label">Select Stock Item *</label>
+                <label className="form-label">Stock Item Needed *</label>
                 <select className="form-select" value={procStockId} onChange={(e) => setProcStockId(e.target.value)} required>
-                  {stockItems.map(s => (
-                    <option key={s.stock_item_id} value={s.stock_item_id}>{s.name} ({s.unit})</option>
-                  ))}
+                  <option value="">-- Choose Stock Item --</option>
+                  {stockItems.map(s => <option key={s.stock_item_id} value={s.stock_item_id}>{s.name}</option>)}
                 </select>
               </div>
               <div className="form-row">
                 <div className="form-group">
-                  <label className="form-label">Quantity Ordered *</label>
-                  <input type="number" step="0.1" className="form-input" placeholder="Quantity" value={procQty} onChange={(e) => setProcQty(e.target.value)} required />
+                  <label className="form-label">Quantity to Order (Meters) *</label>
+                  <input type="number" step="0.01" className="form-input" placeholder="e.g. 500" value={procQty} onChange={(e) => setProcQty(e.target.value)} required />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Supplier Name</label>
-                  <input type="text" className="form-input" placeholder="Supplier name" value={procSupplier} onChange={(e) => setProcSupplier(e.target.value)} />
+                  <label className="form-label">Expected Arrival Date *</label>
+                  <input type="date" className="form-input" value={procExpectedDate} onChange={(e) => setProcExpectedDate(e.target.value)} required />
                 </div>
               </div>
               <div className="form-group">
-                <label className="form-label">Expected Arrival Date *</label>
-                <input type="date" className="form-input" value={procExpectedDate} onChange={(e) => setProcExpectedDate(e.target.value)} required />
+                <label className="form-label">Supplier / Mill</label>
+                <input type="text" className="form-input" placeholder="e.g. Ahmedabad Cloth Agency" value={procSupplier} onChange={(e) => setProcSupplier(e.target.value)} />
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowProcurementModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={loading}>Create Procurement</button>
+                <button type="submit" className="btn btn-primary" disabled={loading}>{loading ? 'Creating...' : 'Create Procurement Order'}</button>
               </div>
             </form>
           </div>

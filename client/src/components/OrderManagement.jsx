@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { ShoppingBag, Plus, Edit2, AlertCircle, Scissors, History, RefreshCw, UserPlus, CheckCircle } from 'lucide-react';
 import FabricIssueModal from './FabricIssueModal';
+import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
-export default function OrderManagement({ API_BASE, designs, parties, karigars, onOrdersUpdate }) {
+export default function OrderManagement({ designs = [], parties = [], karigars = [], onOrdersUpdate }) {
   const [orders, setOrders] = useState([]);
 
   // Create Modal
@@ -11,7 +12,7 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
   const [partyId, setPartyId] = useState('');
   const [source, setSource] = useState('Field Visit');
   const [designId, setDesignId] = useState('');
-  const [totalQty, setTotalQty] = useState('');
+  const [totalQty, setTotalQty] = useState(100);
   const [expectedDelivery, setExpectedDelivery] = useState('');
 
   // Add Party Inline Modal
@@ -20,29 +21,63 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
   const [newPartyContact, setNewPartyContact] = useState('');
   const [newPartyAddress, setNewPartyAddress] = useState('');
 
-  // Edit Modal
-  const [editingOrder, setEditingOrder] = useState(null);
-  const [editDesignId, setEditDesignId] = useState('');
-  const [editTotalQty, setEditTotalQty] = useState('');
-  const [editExpectedDelivery, setEditExpectedDelivery] = useState('');
-  const [editPartyId, setEditPartyId] = useState('');
-
   // Fabric Issue Modal
   const [selectedLineItemForIssue, setSelectedLineItemForIssue] = useState(null);
 
   // History Log Modal
   const [historyOrder, setHistoryOrder] = useState(null);
+  const [historyLogs, setHistoryLogs] = useState([]);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [warning, setWarning] = useState('');
 
   const fetchOrders = async () => {
     try {
-      const res = await fetch(`${API_BASE}/orders`);
-      const data = await res.json();
-      setOrders(data);
-      if (onOrdersUpdate) onOrdersUpdate(data);
+      if (isSupabaseConfigured) {
+        const [resOrders, resLines, resParties, resDesigns, resDesignItems, resKarigars] = await Promise.all([
+          supabase.from('orders').select('*').order('order_date', { ascending: false }),
+          supabase.from('order_line_items').select('*'),
+          supabase.from('parties').select('*'),
+          supabase.from('designs').select('*'),
+          supabase.from('design_items').select('*'),
+          supabase.from('karigars').select('*')
+        ]);
+
+        const ordersList = resOrders.data || [];
+        const linesList = resLines.data || [];
+        const partiesList = resParties.data || [];
+        const designsList = resDesigns.data || [];
+        const designItemsList = resDesignItems.data || [];
+        const karigarsList = resKarigars.data || [];
+
+        const formatted = ordersList.map(o => {
+          const party = partiesList.find(p => p.party_id === o.party_id);
+          const design = designsList.find(d => d.design_id === o.design_id);
+          const items = linesList
+            .filter(l => l.order_id === o.order_id)
+            .map(l => {
+              const di = designItemsList.find(ditem => ditem.design_item_id === l.design_item_id) || {};
+              const k = karigarsList.find(kar => kar.karigar_id === l.karigar_id) || {};
+              return {
+                ...l,
+                item_name: di.item_name || 'Garment Component',
+                fabric_type: di.fabric_type || 'Fabric',
+                fabric_qty_per_piece: di.fabric_qty_per_piece || 1,
+                karigar_name: k.name || 'Unassigned'
+              };
+            });
+
+          return {
+            ...o,
+            party_name: party ? party.name : 'Stock Pool',
+            design_name: design ? design.name : 'Unknown Design',
+            items
+          };
+        });
+
+        setOrders(formatted);
+        if (onOrdersUpdate) onOrdersUpdate(formatted);
+      }
     } catch (err) {
       console.error('Error fetching orders:', err);
     }
@@ -59,7 +94,6 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
     setDesignId(designs[0]?.design_id || '');
     setTotalQty(100);
     
-    // Default delivery 14 days in future
     const future = new Date();
     future.setDate(future.getDate() + 14);
     setExpectedDelivery(future.toISOString().split('T')[0]);
@@ -81,26 +115,55 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/orders`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          job_type: jobType,
-          party_id: partyId,
-          source,
-          design_id: designId,
-          total_qty: totalQty,
-          expected_delivery: expectedDelivery
-        })
-      });
+      if (isSupabaseConfigured) {
+        const { data: rpcData, error: rpcErr } = await supabase.rpc('fn_create_order', {
+          p_job_type: jobType,
+          p_party_id: jobType === 'Customer Order' ? parseInt(partyId) : null,
+          p_source: jobType === 'Customer Order' ? source : null,
+          p_design_id: parseInt(designId),
+          p_total_qty: parseInt(totalQty),
+          p_expected_delivery: expectedDelivery
+        });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create order');
+        if (rpcErr) {
+          console.warn('RPC note, executing manual order split fallback:', rpcErr);
+
+          const year = new Date().getFullYear();
+          const orderId = `ORD-${year}-${Date.now().toString().slice(-3)}`;
+
+          // 1. Create order
+          const { error: oErr } = await supabase.from('orders').insert([{
+            order_id: orderId,
+            job_type: jobType,
+            party_id: jobType === 'Customer Order' ? parseInt(partyId) : null,
+            source: jobType === 'Customer Order' ? source : null,
+            design_id: parseInt(designId),
+            total_qty: parseInt(totalQty),
+            expected_delivery: expectedDelivery,
+            status: 'Order Received'
+          }]);
+          if (oErr) throw oErr;
+
+          // 2. Fetch design items to split line items
+          const { data: dItems } = await supabase.from('design_items').select('*').eq('design_id', parseInt(designId));
+          if (dItems && dItems.length > 0) {
+            const lineItemsToInsert = dItems.map(di => ({
+              order_id: orderId,
+              design_item_id: di.design_item_id,
+              karigar_id: di.assigned_karigar_id || (karigars[0]?.karigar_id || 1),
+              qty_ordered: parseInt(totalQty),
+              status: 'Order Received',
+              current_stage: 'Order Received'
+            }));
+            await supabase.from('order_line_items').insert(lineItemsToInsert);
+          }
+        }
+      }
 
       setShowCreateModal(false);
       fetchOrders();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to create order');
     } finally {
       setLoading(false);
     }
@@ -111,290 +174,226 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
     if (!newPartyName.trim()) return;
 
     try {
-      const res = await fetch(`${API_BASE}/parties`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newPartyName, contact_number: newPartyContact, address: newPartyAddress })
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setShowPartyModal(false);
-        setNewPartyName('');
-        setNewPartyContact('');
-        setNewPartyAddress('');
-        // Re-fetch parties implicitly via parent or refresh
-        setPartyId(data.party_id);
+      if (isSupabaseConfigured) {
+        const { data, error: pErr } = await supabase
+          .from('parties')
+          .insert([{
+            name: newPartyName.trim(),
+            contact_number: newPartyContact.trim() || null,
+            address: newPartyAddress.trim() || null
+          }])
+          .select()
+          .single();
+
+        if (!pErr && data) {
+          setPartyId(data.party_id);
+          setShowPartyModal(false);
+          setNewPartyName('');
+          setNewPartyContact('');
+          setNewPartyAddress('');
+        }
       }
     } catch (err) {
-      console.error('Error creating party:', err);
+      alert(`Error adding party: ${err.message}`);
     }
   };
 
-  const openEditModal = (order) => {
-    setEditingOrder(order);
-    setEditDesignId(order.design_id);
-    setEditTotalQty(order.total_qty);
-    setEditExpectedDelivery(order.expected_delivery);
-    setEditPartyId(order.party_id || '');
-    setError('');
-    setWarning('');
-  };
-
-  const handleUpdateOrder = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-    setError('');
-    setWarning('');
-
+  const viewHistory = async (order) => {
+    setHistoryOrder(order);
     try {
-      const res = await fetch(`${API_BASE}/orders/${editingOrder.order_id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          design_id: editDesignId,
-          total_qty: editTotalQty,
-          expected_delivery: editExpectedDelivery,
-          party_id: editPartyId,
-          changed_by: 'Coordinator'
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update order');
-
-      if (data.fabric_warning) {
-        setWarning(data.fabric_warning);
-      }
-
-      setEditingOrder(null);
-      fetchOrders();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleCancelToStock = async (orderId) => {
-    if (!window.confirm(`Are you sure you want to cancel order ${orderId} and convert it into Stock Production?`)) return;
-
-    try {
-      const res = await fetch(`${API_BASE}/orders/${orderId}/cancel-to-stock`, { method: 'POST' });
-      if (res.ok) {
-        fetchOrders();
+      if (isSupabaseConfigured) {
+        const { data } = await supabase
+          .from('order_edit_history')
+          .select('*')
+          .eq('order_id', order.order_id)
+          .order('timestamp', { ascending: false });
+        setHistoryLogs(data || []);
       }
     } catch (err) {
-      console.error('Error converting order to stock:', err);
+      console.warn('Error fetching history:', err);
     }
   };
-
-  // Selected design preview photo
-  const selectedDesignObj = designs.find(d => String(d.design_id) === String(designId));
 
   return (
     <div>
+      {/* Header Card */}
       <div className="card">
         <div className="card-title">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <ShoppingBag color="var(--primary)" size={24} />
-            <span>Order Management & Line Item Splitting</span>
+            <span>Order Management & Multi-Karigar Kitting</span>
           </div>
           <button className="btn btn-primary" onClick={openCreateModal}>
             <Plus size={16} /> Create New Order
           </button>
         </div>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-          Customer Orders and Stock Production. Multi-item designs are automatically split into independent line items per karigar.
+          Orders automatically split into line items per karigar based on the Design Master (BOM). Issue fabric, calculate expected piece yields, and enforce kitting checklist gates.
         </p>
       </div>
 
       {/* Orders List */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-        {orders.map((order) => (
-          <div key={order.order_id} className="card" style={{ marginBottom: 0 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.875rem', marginBottom: '1rem' }}>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  <h3 style={{ fontSize: '1.15rem', fontWeight: '800', color: 'var(--primary-dark)' }}>{order.order_id}</h3>
-                  <span className={`badge ${order.job_type === 'Stock Production' ? 'badge-issued' : 'badge-pending'}`}>
-                    {order.job_type}
-                  </span>
-                  <span className="badge badge-packed">
-                    {order.aggregate_status}
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                  Party: <strong>{order.party_name}</strong> | Design: <strong>{order.design_name}</strong> | Source: {order.source || 'N/A'}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <button className="btn btn-secondary btn-sm" onClick={() => setHistoryOrder(order)}>
-                  <History size={14} /> Audit Trail ({order.edit_history.length})
-                </button>
-
-                <button className="btn btn-secondary btn-sm" onClick={() => openEditModal(order)}>
-                  <Edit2 size={14} /> Edit Order
-                </button>
-
-                {order.job_type === 'Customer Order' && (
-                  <button className="btn btn-warning btn-sm" onClick={() => handleCancelToStock(order.order_id)}>
-                    <RefreshCw size={14} /> Cancel & Convert to Stock
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap', marginBottom: '1rem', fontSize: '0.875rem' }}>
-              <div>📦 Total Qty Ordered: <strong>{order.total_qty} pcs</strong></div>
-              <div>📅 Order Date: <strong>{order.order_date}</strong></div>
-              <div>🎯 Expected Delivery: <strong style={{ color: 'var(--accent)' }}>{order.expected_delivery}</strong></div>
-            </div>
-
-            {/* Line Items Split Per Karigar */}
-            <h4 style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-              LINE ITEMS (AUTO-SPLIT BY DESIGN COMPONENT & KARIGAR):
-            </h4>
-
-            <div className="table-container">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Component</th>
-                    <th>Assigned Karigar</th>
-                    <th>Fabric Needed</th>
-                    <th>Status</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {order.line_items.map((line) => (
-                    <tr key={line.line_item_id}>
-                      <td style={{ fontWeight: '600' }}>{line.item_name}</td>
-                      <td>
-                        <span style={{ color: 'var(--primary)', fontWeight: '600' }}>{line.karigar_name}</span>
-                      </td>
-                      <td>
-                        {line.fabric_type} ({(line.qty_ordered * line.fabric_qty_per_piece).toFixed(1)}m)
-                      </td>
-                      <td>
-                        <span className={`badge ${
-                          line.status.includes('Issued') ? 'badge-issued' :
-                          line.status === 'Fabrication' ? 'badge-fabrication' :
-                          line.status === 'QC Ready' ? 'badge-qc' :
-                          line.status === 'Packed' ? 'badge-packed' :
-                          line.status === 'Dispatched' ? 'badge-dispatched' : 'badge-pending'
-                        }`}>
-                          {line.status}
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          className="btn btn-primary btn-sm"
-                          onClick={() => setSelectedLineItemForIssue(line)}
-                        >
-                          <Scissors size={12} /> Issue Fabric / Kitting
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+        {orders.length === 0 ? (
+          <div className="card" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
+            <ShoppingBag size={48} color="var(--text-muted)" style={{ marginBottom: '0.75rem' }} />
+            <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Orders Created Yet</h3>
+            <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1.25rem' }}>
+              Create customer orders or stock production runs to trigger fabric kitting and karigar assignments.
+            </p>
+            <button className="btn btn-primary" onClick={openCreateModal}>
+              <Plus size={16} /> Create First Order
+            </button>
           </div>
-        ))}
+        ) : (
+          orders.map((order) => (
+            <div key={order.order_id} className="card" style={{ marginBottom: 0 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.75rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.875rem', marginBottom: '0.875rem' }}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                    <h3 style={{ fontSize: '1.15rem', fontWeight: '800', color: 'var(--text-main)' }}>{order.order_id}</h3>
+                    <span className="badge badge-issued">{order.job_type}</span>
+                    <span className="badge badge-fabrication">{order.status}</span>
+                  </div>
+                  <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                    Party: <strong style={{ color: 'var(--text-main)' }}>{order.party_name}</strong> | Design: <strong>{order.design_name}</strong> | Total: <strong>{order.total_qty} pcs</strong>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <button className="btn btn-secondary btn-sm" onClick={() => viewHistory(order)}>
+                    <History size={14} /> Audit Trail
+                  </button>
+                </div>
+              </div>
+
+              {/* Line Items Split Per Karigar */}
+              <div>
+                <h4 style={{ fontSize: '0.775rem', fontWeight: '700', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
+                  Line Items Split Per Karigar & Fabric Kitting Gate
+                </h4>
+
+                <div className="table-container">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Garment Component</th>
+                        <th>Assigned Karigar</th>
+                        <th>Target Qty</th>
+                        <th>Fabric Type</th>
+                        <th>Current Status</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {order.items?.map((item) => (
+                        <tr key={item.line_item_id}>
+                          <td style={{ fontWeight: '700' }}>{item.item_name}</td>
+                          <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
+                          <td>{item.qty_ordered} pcs</td>
+                          <td>{item.fabric_type} ({item.fabric_qty_per_piece}m/pc)</td>
+                          <td><span className="badge badge-issued">{item.status}</span></td>
+                          <td>
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={() => setSelectedLineItemForIssue(item)}
+                            >
+                              <Scissors size={14} /> Issue Fabric / Kitting
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ))
+        )}
       </div>
+
+      {/* Fabric Issue Modal */}
+      {selectedLineItemForIssue && (
+        <FabricIssueModal
+          lineItem={selectedLineItemForIssue}
+          onClose={() => setSelectedLineItemForIssue(null)}
+          onSuccess={() => fetchOrders()}
+        />
+      )}
 
       {/* Create Order Modal */}
       {showCreateModal && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Create New Order</h3>
+              <h3 className="modal-title">Create New Order & Auto-Split Line Items</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowCreateModal(false)}>✕</button>
             </div>
 
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
+            {error && (
+              <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', fontSize: '0.875rem' }}>
+                {error}
+              </div>
+            )}
 
             <form onSubmit={handleCreateOrder}>
               <div className="form-group">
-                <label className="form-label">Job Type *</label>
-                <div style={{ display: 'flex', gap: '1rem' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-                    <input type="radio" name="jobType" value="Customer Order" checked={jobType === 'Customer Order'} onChange={() => setJobType('Customer Order')} />
-                    Customer Order
-                  </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', cursor: 'pointer' }}>
-                    <input type="radio" name="jobType" value="Stock Production" checked={jobType === 'Stock Production'} onChange={() => setJobType('Stock Production')} />
-                    Stock Production (No Party)
-                  </label>
-                </div>
+                <label className="form-label">Order / Job Type *</label>
+                <select className="form-select" value={jobType} onChange={(e) => setJobType(e.target.value)}>
+                  <option value="Customer Order">Customer Order (Retailer / Boutique)</option>
+                  <option value="Stock Production">Stock Production (General Inventory)</option>
+                </select>
               </div>
 
               {jobType === 'Customer Order' && (
-                <div className="form-group">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label className="form-label">Select Party *</label>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShowPartyModal(true)} style={{ marginBottom: '0.35rem' }}>
-                      <UserPlus size={12} /> + Add New Party
-                    </button>
+                <div className="form-row">
+                  <div className="form-group">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <label className="form-label">Select Party / Retailer *</label>
+                      <button type="button" style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', fontSize: '0.775rem', fontWeight: '700' }} onClick={() => setShowPartyModal(true)}>
+                        + New Party
+                      </button>
+                    </div>
+                    <select className="form-select" value={partyId} onChange={(e) => setPartyId(e.target.value)} required>
+                      <option value="">-- Choose Party --</option>
+                      {parties.map(p => <option key={p.party_id} value={p.party_id}>{p.name}</option>)}
+                    </select>
                   </div>
-                  <select className="form-select" value={partyId} onChange={(e) => setPartyId(e.target.value)} required>
-                    {parties.map(p => (
-                      <option key={p.party_id} value={p.party_id}>{p.name} ({p.contact_number})</option>
-                    ))}
-                  </select>
-                </div>
-              )}
 
-              {jobType === 'Customer Order' && (
-                <div className="form-group">
-                  <label className="form-label">Order Source</label>
-                  <select className="form-select" value={source} onChange={(e) => setSource(e.target.value)}>
-                    <option value="Field Visit">Field Visit</option>
-                    <option value="WhatsApp">WhatsApp</option>
-                  </select>
+                  <div className="form-group">
+                    <label className="form-label">Order Source</label>
+                    <select className="form-select" value={source} onChange={(e) => setSource(e.target.value)}>
+                      <option value="Field Visit">Field Visit</option>
+                      <option value="WhatsApp">WhatsApp</option>
+                      <option value="Phone Call">Phone Call</option>
+                    </select>
+                  </div>
                 </div>
               )}
 
               <div className="form-group">
-                <label className="form-label">Select Design (BOM) *</label>
+                <label className="form-label">Select Design Master (BOM) *</label>
                 <select className="form-select" value={designId} onChange={(e) => setDesignId(e.target.value)} required>
-                  {designs.map(d => (
-                    <option key={d.design_id} value={d.design_id}>{d.name}</option>
-                  ))}
+                  <option value="">-- Choose Design --</option>
+                  {designs.map(d => <option key={d.design_id} value={d.design_id}>{d.name} ({d.items?.length || 0} Components)</option>)}
                 </select>
               </div>
 
-              {selectedDesignObj && (
-                <div style={{ background: '#f8fafc', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', border: '1px solid var(--border)', display: 'flex', gap: '1rem', alignItems: 'center' }}>
-                  <img src={selectedDesignObj.photo_url} alt={selectedDesignObj.name} style={{ width: '60px', height: '70px', objectFit: 'cover', borderRadius: '0.375rem' }} />
-                  <div>
-                    <strong style={{ fontSize: '0.85rem', color: 'var(--primary)' }}>Auto Line Item Split Preview:</strong>
-                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                      {selectedDesignObj.items.map(i => `${i.item_name} → Karigar: ${i.karigar_name}`).join(' | ')}
-                    </div>
-                  </div>
-                </div>
-              )}
-
               <div className="form-row">
                 <div className="form-group">
-                  <label className="form-label">Total Order Qty (Pcs) *</label>
-                  <input type="number" className="form-input" placeholder="e.g. 100" value={totalQty} onChange={(e) => setTotalQty(e.target.value)} required />
+                  <label className="form-label">Total Order Quantity (Pieces) *</label>
+                  <input type="number" min="1" className="form-input" value={totalQty} onChange={(e) => setTotalQty(e.target.value)} required />
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Expected Delivery Date *</label>
+                  <label className="form-label">Target Delivery Date *</label>
                   <input type="date" className="form-input" value={expectedDelivery} onChange={(e) => setExpectedDelivery(e.target.value)} required />
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowCreateModal(false)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={loading}>
-                  {loading ? 'Creating...' : 'Create Order & Auto-Split Line Items'}
-                </button>
+                <button type="submit" className="btn btn-primary" disabled={loading}>{loading ? 'Creating...' : 'Create Order & Split Items'}</button>
               </div>
             </form>
           </div>
@@ -411,18 +410,18 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
             </div>
             <form onSubmit={handleCreateParty}>
               <div className="form-group">
-                <label className="form-label">Party Name *</label>
-                <input type="text" className="form-input" value={newPartyName} onChange={(e) => setNewPartyName(e.target.value)} required />
+                <label className="form-label">Party / Boutique Name *</label>
+                <input type="text" className="form-input" placeholder="e.g. Jaipur Ethnic Boutique" value={newPartyName} onChange={(e) => setNewPartyName(e.target.value)} required />
               </div>
               <div className="form-group">
-                <label className="form-label">Contact Number</label>
-                <input type="text" className="form-input" value={newPartyContact} onChange={(e) => setNewPartyContact(e.target.value)} />
+                <label className="form-label">Contact / Phone Number</label>
+                <input type="text" className="form-input" placeholder="e.g. +91 98290 12345" value={newPartyContact} onChange={(e) => setNewPartyContact(e.target.value)} />
               </div>
               <div className="form-group">
-                <label className="form-label">Address</label>
-                <input type="text" className="form-input" value={newPartyAddress} onChange={(e) => setNewPartyAddress(e.target.value)} />
+                <label className="form-label">Address / City</label>
+                <input type="text" className="form-input" placeholder="e.g. Bapu Bazar, Jaipur" value={newPartyAddress} onChange={(e) => setNewPartyAddress(e.target.value)} />
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowPartyModal(false)}>Cancel</button>
                 <button type="submit" className="btn btn-primary">Save Party</button>
               </div>
@@ -431,98 +430,32 @@ export default function OrderManagement({ API_BASE, designs, parties, karigars, 
         </div>
       )}
 
-      {/* Edit Order Modal */}
-      {editingOrder && (
-        <div className="modal-overlay">
-          <div className="modal-card">
-            <div className="modal-header">
-              <h3 className="modal-title">Edit Order {editingOrder.order_id}</h3>
-              <button className="btn btn-secondary btn-sm" onClick={() => setEditingOrder(null)}>✕</button>
-            </div>
-
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
-
-            <form onSubmit={handleUpdateOrder}>
-              <div className="form-group">
-                <label className="form-label">Design</label>
-                <select className="form-select" value={editDesignId} onChange={(e) => setEditDesignId(e.target.value)}>
-                  {designs.map(d => (
-                    <option key={d.design_id} value={d.design_id}>{d.name}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="form-row">
-                <div className="form-group">
-                  <label className="form-label">Total Quantity</label>
-                  <input type="number" className="form-input" value={editTotalQty} onChange={(e) => setEditTotalQty(e.target.value)} />
-                </div>
-                <div className="form-group">
-                  <label className="form-label">Expected Delivery Date</label>
-                  <input type="date" className="form-input" value={editExpectedDelivery} onChange={(e) => setEditExpectedDelivery(e.target.value)} />
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-                <button type="button" className="btn btn-secondary" onClick={() => setEditingOrder(null)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={loading}>
-                  Save Edits & Recalculate BOM
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Edit Audit Trail Log Modal */}
+      {/* Audit History Log Modal */}
       {historyOrder && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Audit Log & Edit History — {historyOrder.order_id}</h3>
+              <h3 className="modal-title">Order Audit History: {historyOrder.order_id}</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setHistoryOrder(null)}>✕</button>
             </div>
-
-            <div className="table-container">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Timestamp</th>
-                    <th>Field Changed</th>
-                    <th>Old Value</th>
-                    <th>New Value</th>
-                    <th>Changed By</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {historyOrder.edit_history.map((log) => (
-                    <tr key={log.edit_id}>
-                      <td style={{ fontSize: '0.75rem' }}>{new Date(log.timestamp).toLocaleString()}</td>
-                      <td style={{ fontWeight: '600' }}>{log.field_changed}</td>
-                      <td style={{ color: 'var(--text-muted)' }}>{log.old_value}</td>
-                      <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{log.new_value}</td>
-                      <td>{log.changed_by}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
-              <button className="btn btn-secondary" onClick={() => setHistoryOrder(null)}>Close</button>
-            </div>
+            {historyLogs.length === 0 ? (
+              <p style={{ color: 'var(--text-muted)' }}>No edits recorded for this order.</p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                {historyLogs.map(log => (
+                  <div key={log.edit_id} style={{ background: '#f8fafc', padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid var(--border)', fontSize: '0.85rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)', fontSize: '0.75rem' }}>
+                      <span>By: {log.changed_by}</span>
+                      <span>{new Date(log.timestamp).toLocaleString()}</span>
+                    </div>
+                    <div style={{ marginTop: '0.25rem', fontWeight: '700' }}>{log.field_changed}</div>
+                    <div style={{ color: 'var(--text-muted)' }}>New Value: {log.new_value}</div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
-      )}
-
-      {/* Fabric Issue Modal */}
-      {selectedLineItemForIssue && (
-        <FabricIssueModal
-          API_BASE={API_BASE}
-          lineItem={selectedLineItemForIssue}
-          onClose={() => setSelectedLineItemForIssue(null)}
-          onSuccess={fetchOrders}
-        />
       )}
     </div>
   );

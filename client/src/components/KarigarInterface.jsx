@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { CheckCircle2, Scissors, PackageCheck, AlertCircle, Camera, Sparkles } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { CheckCircle2, Scissors, PackageCheck, AlertCircle, Camera, Sparkles, UploadCloud } from 'lucide-react';
+import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
-export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
+export default function KarigarInterface({ karigarId, karigarName }) {
   const [lineItems, setLineItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -14,14 +15,46 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
   // Dyeing Sample Modal State
   const [dyeingLineItem, setDyeingLineItem] = useState(null);
   const [dyeingPhotoUrl, setDyeingPhotoUrl] = useState('');
+  const [dyeingPreview, setDyeingPreview] = useState('');
   const [dyeingReason, setDyeingReason] = useState('');
   const [dyeingSuccess, setDyeingSuccess] = useState('');
+  const fileInputRef = useRef(null);
 
   const fetchKarigarItems = async () => {
     try {
-      const res = await fetch(`${API_BASE}/karigar/${karigarId}/line-items`);
-      const data = await res.json();
-      setLineItems(data);
+      if (isSupabaseConfigured && karigarId) {
+        // Fetch only the line items assigned to this karigar
+        const [resLines, resDesigns, resDesignItems, resIssues] = await Promise.all([
+          supabase.from('order_line_items').select('*').eq('karigar_id', karigarId),
+          supabase.from('designs').select('*'),
+          supabase.from('design_items').select('*'),
+          supabase.from('fabric_issue').select('*')
+        ]);
+
+        const lines = resLines.data || [];
+        const designs = resDesigns.data || [];
+        const designItems = resDesignItems.data || [];
+        const issues = resIssues.data || [];
+
+        const formatted = lines.map(l => {
+          const di = designItems.find(d => d.design_item_id === l.design_item_id) || {};
+          const d = designs.find(des => des.design_id === di.design_id) || {};
+          const latestIssue = issues.filter(i => i.line_item_id === l.line_item_id).pop();
+
+          return {
+            ...l,
+            item_name: di.item_name || 'Component',
+            fabric_type: di.fabric_type || 'Fabric',
+            design_name: d.name || 'Design',
+            design_photo: d.photo_url,
+            expected_pieces: latestIssue?.expected_pieces || l.qty_ordered,
+            quantity_issued: latestIssue?.quantity_issued || 0,
+            issue_date: latestIssue?.issue_date
+          };
+        });
+
+        setLineItems(formatted);
+      }
     } catch (err) {
       console.error('Error fetching karigar line items:', err);
     }
@@ -33,7 +66,6 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
 
   const handleUpdateStatus = async (lineItemId, nextStep) => {
     if (nextStep === 'Packing Done') {
-      // Open Leftover Fabric Mandatory Modal
       const item = lineItems.find(l => l.line_item_id === lineItemId);
       setSelectedLineItem(item);
       setLeftoverAction('fully_used');
@@ -42,12 +74,16 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/line-items/${lineItemId}/karigar-status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ step: nextStep })
-      });
-      if (res.ok) fetchKarigarItems();
+      if (isSupabaseConfigured) {
+        await supabase
+          .from('order_line_items')
+          .update({
+            status: nextStep,
+            current_stage: nextStep
+          })
+          .eq('line_item_id', lineItemId);
+      }
+      fetchKarigarItems();
     } catch (err) {
       console.error('Error updating status:', err);
     }
@@ -65,25 +101,75 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/line-items/${selectedLineItem.line_item_id}/karigar-status`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          step: 'Packing Done',
-          leftover_action: leftoverAction,
-          leftover_qty: leftoverQty ? parseFloat(leftoverQty) : 0
-        })
-      });
+      if (isSupabaseConfigured) {
+        // Use RPC function fn_reconcile_leftover
+        const { error: rpcErr } = await supabase.rpc('fn_reconcile_leftover', {
+          p_line_item_id: selectedLineItem.line_item_id,
+          p_leftover_action: leftoverAction,
+          p_leftover_qty: leftoverQty ? parseFloat(leftoverQty) : 0
+        });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to complete packing');
+        if (rpcErr) {
+          console.warn('RPC note, executing manual fallback:', rpcErr);
+
+          await supabase.from('fabric_reconciliation').insert([{
+            line_item_id: selectedLineItem.line_item_id,
+            leftover_action: leftoverAction,
+            leftover_qty: leftoverQty ? parseFloat(leftoverQty) : 0
+          }]);
+
+          if (leftoverAction === 'returned' && parseFloat(leftoverQty) > 0) {
+            const { data: sItem } = await supabase.from('stock_items').select('*').ilike('name', selectedLineItem.fabric_type).maybeSingle();
+            if (sItem) {
+              const newBal = (parseFloat(sItem.current_balance) || 0) + parseFloat(leftoverQty);
+              await supabase.from('stock_items').update({ current_balance: newBal }).eq('stock_item_id', sItem.stock_item_id);
+            }
+          }
+
+          await supabase.from('order_line_items').update({
+            status: 'Packing Done',
+            current_stage: 'Packing Done'
+          }).eq('line_item_id', selectedLineItem.line_item_id);
+        }
+      }
 
       setSelectedLineItem(null);
       fetchKarigarItems();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to complete packing');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDyeingPhotoSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      setDyeingPreview(reader.result);
+      setDyeingPhotoUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+
+    if (isSupabaseConfigured) {
+      try {
+        const fileExt = file.name.split('.').pop();
+        const fileName = `dyeing_${Date.now()}.${fileExt}`;
+        const filePath = `dyeing/${fileName}`;
+
+        const { error: uploadError } = await supabase.storage
+          .from('ethnicwear-assets')
+          .upload(filePath, file);
+
+        if (!uploadError) {
+          const { data } = supabase.storage.from('ethnicwear-assets').getPublicUrl(filePath);
+          if (data?.publicUrl) setDyeingPhotoUrl(data.publicUrl);
+        }
+      } catch (e) {
+        console.warn('Storage upload note:', e);
+      }
     }
   };
 
@@ -95,26 +181,25 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
     setError('');
 
     try {
-      const res = await fetch(`${API_BASE}/dyeing-approval`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      if (isSupabaseConfigured) {
+        await supabase.from('dyeing_approvals').insert([{
           line_item_id: dyeingLineItem.line_item_id,
-          photo_url: dyeingPhotoUrl || 'https://images.unsplash.com/photo-1579783902614-a3fb3927b675?auto=format&fit=crop&w=600&q=80',
-          reason: dyeingReason || 'Dyeing sample submitted for approval'
-        })
-      });
+          photo_url: dyeingPhotoUrl || dyeingPreview,
+          reason: dyeingReason || 'First dyeing piece ready for shade approval',
+          status: 'pending'
+        }]);
+      }
 
-      if (!res.ok) throw new Error('Failed to submit dyeing sample');
-
-      setDyeingSuccess('Dyeing sample sent to Owner for approval!');
+      setDyeingSuccess('Photo sent to Owner for approval!');
       setTimeout(() => {
         setDyeingLineItem(null);
         setDyeingSuccess('');
-        fetchKarigarItems();
-      }, 1200);
+        setDyeingPhotoUrl('');
+        setDyeingPreview('');
+        setDyeingReason('');
+      }, 1500);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'Failed to submit dyeing approval');
     } finally {
       setLoading(false);
     }
@@ -122,213 +207,179 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
 
   return (
     <div className="karigar-mobile-container">
-      {/* Karigar Welcome Header Card */}
-      <div className="card" style={{ background: 'linear-gradient(135deg, #312e81 0%, #1e1b4b 100%)', color: 'white' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      {/* Mobile Top Header */}
+      <div className="karigar-card" style={{ background: 'linear-gradient(135deg, #312e81 0%, #4338ca 100%)', color: 'white' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
-            <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#a5b4fc' }}>
-              KARIGAR MOBILE WORKSPACE
+            <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em', opacity: 0.85 }}>
+              Artisan Mobile Workspace
             </span>
-            <h2 style={{ fontSize: '1.35rem', fontWeight: '800', margin: '0.2rem 0' }}>
-              Namaste, {karigarName}! 👋
-            </h2>
-            <p style={{ fontSize: '0.8rem', color: '#c7d2fe' }}>
-              Your assigned job queue & 3-step progress portal
-            </p>
+            <h2 style={{ fontSize: '1.35rem', fontWeight: '800' }}>{karigarName}</h2>
           </div>
-          <div style={{ background: 'rgba(255,255,255,0.15)', padding: '0.5rem 0.875rem', borderRadius: '0.75rem', textAlign: 'center' }}>
-            <span style={{ fontSize: '0.7rem', color: '#a5b4fc', display: 'block' }}>ACTIVE ORDERS</span>
-            <strong style={{ fontSize: '1.25rem' }}>{lineItems.length}</strong>
+          <div style={{ background: 'rgba(255,255,255,0.2)', padding: '0.5rem', borderRadius: '0.5rem' }}>
+            <Scissors color="white" size={24} />
           </div>
         </div>
       </div>
 
-      {lineItems.length === 0 && (
-        <div className="card" style={{ textAlign: 'center', padding: '2.5rem 1rem' }}>
-          <PackageCheck size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
-          <h3 style={{ fontSize: '1rem', fontWeight: '600' }}>No Orders Assigned Right Now</h3>
-          <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>New orders will appear here automatically when fabric is issued by coordinator.</p>
-        </div>
-      )}
-
-      {/* WhatsApp-Style Line Item Cards */}
-      {lineItems.map((line) => {
-        const step1Done = ['Fabric Received', 'Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(line.status);
-        const step2Done = ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(line.status);
-        const step3Done = ['Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(line.status);
-
-        return (
-          <div key={line.line_item_id} className="karigar-card">
-            <div style={{ display: 'flex', gap: '0.875rem', marginBottom: '0.875rem' }}>
-              <img
-                src={line.design_photo || 'https://images.unsplash.com/photo-1610030469983-98e550d6193c?auto=format&fit=crop&w=600&q=80'}
-                alt={line.design_name}
-                style={{ width: '70px', height: '85px', objectFit: 'cover', borderRadius: '0.5rem' }}
-              />
-              <div style={{ flex: 1 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                  <h3 style={{ fontSize: '1.05rem', fontWeight: '800', color: 'var(--text-main)' }}>
-                    {line.item_name} — {line.order_id}
-                  </h3>
-                  <span className={`badge ${step3Done ? 'badge-packed' : step2Done ? 'badge-fabrication' : step1Done ? 'badge-issued' : 'badge-pending'}`}>
-                    {line.status}
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
-                  Design: <strong>{line.design_name}</strong>
-                </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                  Party: <strong>{line.party_name}</strong>
-                </div>
-                <div style={{ marginTop: '0.35rem', fontSize: '0.85rem', fontWeight: '700', color: 'var(--primary)' }}>
-                  🎯 Expected Output: {line.total_expected_pieces} pcs
-                </div>
-              </div>
-            </div>
-
-            {/* 3-Step Pipeline Indicator */}
-            <div className="karigar-step-indicator">
-              <div className={`karigar-step-node ${step1Done ? 'completed' : 'active'}`}>1</div>
-              <div className={`karigar-step-node ${step2Done ? 'completed' : step1Done ? 'active' : ''}`}>2</div>
-              <div className={`karigar-step-node ${step3Done ? 'completed' : step2Done ? 'active' : ''}`}>3</div>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', fontWeight: '600', color: 'var(--text-muted)', marginBottom: '1.25rem', padding: '0 0.25rem' }}>
-              <span style={{ color: step1Done ? '#10b981' : 'inherit' }}>1. Fabric Received</span>
-              <span style={{ color: step2Done ? '#10b981' : 'inherit' }}>2. Fabrication</span>
-              <span style={{ color: step3Done ? '#10b981' : 'inherit' }}>3. Packing Done</span>
-            </div>
-
-            {/* Step Action Buttons */}
-            {!step1Done && (
-              <button
-                className="btn btn-primary btn-lg"
-                style={{ width: '100%' }}
-                onClick={() => handleUpdateStatus(line.line_item_id, 'Fabric Received')}
-              >
-                <CheckCircle2 size={20} /> Mark Fabric Received
-              </button>
-            )}
-
-            {step1Done && !step2Done && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                <button
-                  className="btn btn-primary btn-lg"
-                  style={{ width: '100%' }}
-                  onClick={() => handleUpdateStatus(line.line_item_id, 'Fabrication')}
-                >
-                  <Scissors size={20} /> Start Fabrication
-                </button>
-              </div>
-            )}
-
-            {step2Done && !step3Done && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                {/* Optional Dyeing Side-Action */}
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ width: '100%', borderColor: 'var(--accent)', color: 'var(--accent)' }}
-                  onClick={() => { setDyeingLineItem(line); setError(''); setDyeingSuccess(''); }}
-                >
-                  <Camera size={18} /> Dyeing Sample Ready (Send Photo to Owner)
-                </button>
-
-                {line.dyeing_status && (
-                  <div style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', borderRadius: '0.375rem', background: line.dyeing_status === 'approved' ? '#d1fae5' : line.dyeing_status === 'rejected' ? '#fee2e2' : '#fef3c7' }}>
-                    Dyeing Sample Status: <strong>{line.dyeing_status.toUpperCase()}</strong>
-                  </div>
-                )}
-
-                <button
-                  className="btn btn-success btn-lg"
-                  style={{ width: '100%' }}
-                  onClick={() => handleUpdateStatus(line.line_item_id, 'Packing Done')}
-                >
-                  <PackageCheck size={20} /> Mark Packing Done & Reconciliation
-                </button>
-              </div>
-            )}
-
-            {step3Done && (
-              <div style={{ background: '#ecfdf5', color: '#047857', padding: '0.75rem', borderRadius: '0.5rem', textStyle: 'center', fontSize: '0.85rem', fontWeight: '700', textAlign: 'center' }}>
-                ✓ Packing Complete! Ready for QC spot check.
-              </div>
-            )}
+      {/* Active Job Cards */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+        {lineItems.length === 0 ? (
+          <div className="karigar-card" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
+            <Scissors size={40} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
+            <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Active Jobs Assigned</h3>
+            <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
+              When an order is placed and fabric is issued to you, your task card will appear here.
+            </p>
           </div>
-        );
-      })}
+        ) : (
+          lineItems.map((item) => {
+            const isStep1Done = ['Fabric Received', 'Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
+            const isStep2Done = ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
+            const isStep3Done = ['Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
 
-      {/* Mandatory Leftover Fabric Modal */}
+            return (
+              <div key={item.line_item_id} className="karigar-card">
+                {/* Design Header */}
+                <div style={{ display: 'flex', gap: '0.75rem', marginBottom: '1rem' }}>
+                  {item.design_photo && (
+                    <img
+                      src={item.design_photo}
+                      alt={item.design_name}
+                      style={{ width: '60px', height: '75px', objectFit: 'cover', borderRadius: '0.375rem', border: '1px solid var(--border)' }}
+                    />
+                  )}
+                  <div style={{ flex: 1 }}>
+                    <span className="badge badge-issued">{item.order_id}</span>
+                    <h3 style={{ fontSize: '1.1rem', fontWeight: '800', marginTop: '0.2rem' }}>
+                      {item.item_name} ({item.qty_ordered} pcs)
+                    </h3>
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      Fabric: {item.fabric_type}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3-Step Progress Nodes */}
+                <div className="karigar-step-indicator">
+                  <div className={`karigar-step-node ${isStep1Done ? 'completed' : 'active'}`}>1</div>
+                  <div className={`karigar-step-node ${isStep2Done ? 'completed' : isStep1Done ? 'active' : ''}`}>2</div>
+                  <div className={`karigar-step-node ${isStep3Done ? 'completed' : isStep2Done ? 'active' : ''}`}>3</div>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.725rem', color: 'var(--text-muted)', marginBottom: '1.25rem', textAlign: 'center' }}>
+                  <span style={{ width: '30%', fontWeight: isStep1Done ? '700' : 'normal' }}>Fabric Received</span>
+                  <span style={{ width: '30%', fontWeight: isStep2Done ? '700' : 'normal' }}>Fabrication</span>
+                  <span style={{ width: '30%', fontWeight: isStep3Done ? '700' : 'normal' }}>Packing Done</span>
+                </div>
+
+                {/* Step Action Buttons */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                  {!isStep1Done && (
+                    <button
+                      className="btn btn-primary btn-lg"
+                      onClick={() => handleUpdateStatus(item.line_item_id, 'Fabric Received')}
+                    >
+                      <CheckCircle2 size={18} /> Step 1: Mark Fabric Received
+                    </button>
+                  )}
+
+                  {isStep1Done && !isStep2Done && (
+                    <>
+                      <button
+                        className="btn btn-primary btn-lg"
+                        onClick={() => handleUpdateStatus(item.line_item_id, 'Fabrication')}
+                      >
+                        <Scissors size={18} /> Step 2: Start Fabrication
+                      </button>
+
+                      <button
+                        className="btn btn-warning btn-sm"
+                        onClick={() => setDyeingLineItem(item)}
+                      >
+                        <Camera size={14} /> Send Dyeing Sample Photo to Owner
+                      </button>
+                    </>
+                  )}
+
+                  {isStep2Done && !isStep3Done && (
+                    <>
+                      <button
+                        className="btn btn-success btn-lg"
+                        onClick={() => handleUpdateStatus(item.line_item_id, 'Packing Done')}
+                      >
+                        <PackageCheck size={18} /> Step 3: Mark Packing Done & Return Leftover
+                      </button>
+
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setDyeingLineItem(item)}
+                      >
+                        <Camera size={14} /> Send Photo to Owner
+                      </button>
+                    </>
+                  )}
+
+                  {isStep3Done && (
+                    <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem', borderRadius: '0.5rem', textAlign: 'center', fontWeight: '700', fontSize: '0.9rem' }}>
+                      ✅ Packing Completed & Ready for QC / Store Handover
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Mandatory Leftover Fabric Prompt Modal */}
       {selectedLineItem && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Leftover Fabric Prompt (Mandatory)</h3>
+              <h3 className="modal-title">Leftover Fabric Reconciliation</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setSelectedLineItem(null)}>✕</button>
             </div>
 
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
+            {error && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', fontSize: '0.85rem' }}>{error}</div>}
+
+            <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
+              Before marking <strong>Packing Done</strong> for {selectedLineItem.item_name} ({selectedLineItem.order_id}), please declare leftover fabric status:
+            </p>
 
             <form onSubmit={handleConfirmPackingDone}>
-              <p style={{ fontSize: '0.9rem', marginBottom: '1rem' }}>
-                Order <strong>{selectedLineItem.order_id} ({selectedLineItem.item_name})</strong> is done. What happened to the leftover fabric?
-              </p>
-
               <div className="form-group">
-                <label style={{ display: 'block', margin: '0.5rem 0', cursor: 'pointer' }}>
-                  <input
-                    type="radio"
-                    name="leftover"
-                    value="fully_used"
-                    checked={leftoverAction === 'fully_used'}
-                    onChange={() => setLeftoverAction('fully_used')}
-                  />
-                  {' '} Fully Used (No leftover)
-                </label>
-
-                <label style={{ display: 'block', margin: '0.5rem 0', cursor: 'pointer' }}>
-                  <input
-                    type="radio"
-                    name="leftover"
-                    value="returned"
-                    checked={leftoverAction === 'returned'}
-                    onChange={() => setLeftoverAction('returned')}
-                  />
-                  {' '} Returning to Store
-                </label>
-
-                <label style={{ display: 'block', margin: '0.5rem 0', cursor: 'pointer' }}>
-                  <input
-                    type="radio"
-                    name="leftover"
-                    value="kept"
-                    checked={leftoverAction === 'kept'}
-                    onChange={() => setLeftoverAction('kept')}
-                  />
-                  {' '} Keeping for Next Order
-                </label>
+                <label className="form-label">Leftover Fabric Action *</label>
+                <select className="form-select" value={leftoverAction} onChange={(e) => setLeftoverAction(e.target.value)}>
+                  <option value="fully_used">Fabric Fully Used (Zero Leftover)</option>
+                  <option value="returned">Returning Leftover Fabric to Store</option>
+                  <option value="kept">Retained at Workshop for Next Job</option>
+                </select>
               </div>
 
-              {(leftoverAction === 'returned' || leftoverAction === 'kept') && (
+              {leftoverAction !== 'fully_used' && (
                 <div className="form-group">
-                  <label className="form-label">Enter Leftover Meters *</label>
+                  <label className="form-label">Leftover Meters *</label>
                   <input
                     type="number"
                     step="0.1"
+                    min="0.1"
                     className="form-input"
-                    placeholder="e.g. 5.5 meters"
+                    placeholder="e.g. 4.5 meters"
                     value={leftoverQty}
                     onChange={(e) => setLeftoverQty(e.target.value)}
                     required
                   />
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem', display: 'block' }}>
+                    {leftoverAction === 'returned' ? 'This quantity will be automatically credited back to store inventory.' : 'Will be tracked on your artisan balance.'}
+                  </span>
                 </div>
               )}
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1.25rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setSelectedLineItem(null)}>Cancel</button>
                 <button type="submit" className="btn btn-success" disabled={loading}>
-                  Confirm & Complete Packing
+                  {loading ? 'Submitting...' : 'Confirm & Complete Packing'}
                 </button>
               </div>
             </form>
@@ -336,28 +387,45 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
         </div>
       )}
 
-      {/* Dyeing Sample Ready Modal */}
+      {/* Dyeing Sample Photo Modal */}
       {dyeingLineItem && (
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Submit Dyeing Sample for Approval</h3>
+              <h3 className="modal-title">Upload Dyeing Sample Photo</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setDyeingLineItem(null)}>✕</button>
             </div>
 
-            {error && <div style={{ color: 'red', marginBottom: '1rem' }}>{error}</div>}
-            {dyeingSuccess && <div style={{ color: 'green', marginBottom: '1rem', fontWeight: '700' }}>{dyeingSuccess}</div>}
+            {error && <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', fontSize: '0.85rem' }}>{error}</div>}
+            {dyeingSuccess && <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', fontSize: '0.85rem', fontWeight: '700' }}>{dyeingSuccess}</div>}
 
             <form onSubmit={handleSubmitDyeingSample}>
               <div className="form-group">
-                <label className="form-label">Dyeing Sample Photo URL</label>
-                <input
-                  type="url"
-                  className="form-input"
-                  placeholder="https://example.com/dyeing-photo.jpg"
-                  value={dyeingPhotoUrl}
-                  onChange={(e) => setDyeingPhotoUrl(e.target.value)}
-                />
+                <label className="form-label">Upload Photo from Mobile / Device *</label>
+                <div
+                  style={{ border: '2px dashed var(--border)', padding: '1.25rem', borderRadius: '0.75rem', textAlign: 'center', cursor: 'pointer', background: '#fafafa' }}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <input
+                    type="file"
+                    ref={fileInputRef}
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={handleDyeingPhotoSelect}
+                  />
+
+                  {dyeingPreview ? (
+                    <div>
+                      <img src={dyeingPreview} alt="Sample" style={{ width: '120px', height: '140px', objectFit: 'cover', borderRadius: '0.5rem', margin: '0 auto 0.5rem auto' }} />
+                      <div style={{ color: '#10b981', fontWeight: '700', fontSize: '0.85rem' }}>Photo Selected (Click to change)</div>
+                    </div>
+                  ) : (
+                    <div>
+                      <Camera size={36} color="var(--primary)" style={{ margin: '0 auto 0.5rem auto' }} />
+                      <div style={{ fontWeight: '700', fontSize: '0.9rem' }}>Tap to take photo or choose from gallery</div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="form-group">
@@ -365,15 +433,17 @@ export default function KarigarInterface({ API_BASE, karigarId, karigarName }) {
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="e.g. Shade match checked against swatch #4"
+                  placeholder="e.g. First piece dyed, please verify shade"
                   value={dyeingReason}
                   onChange={(e) => setDyeingReason(e.target.value)}
                 />
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.25rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setDyeingLineItem(null)}>Cancel</button>
-                <button type="submit" className="btn btn-primary" disabled={loading}>Submit Photo to Owner</button>
+                <button type="submit" className="btn btn-primary" disabled={loading || !dyeingPreview}>
+                  {loading ? 'Sending...' : 'Send to Owner for Approval'}
+                </button>
               </div>
             </form>
           </div>

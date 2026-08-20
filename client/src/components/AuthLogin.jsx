@@ -1,25 +1,31 @@
 import React, { useState } from 'react';
-import { Scissors, Lock, Mail, AlertCircle, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Scissors, Lock, Mail, AlertCircle, ArrowRight, ShieldCheck, UserCheck } from 'lucide-react';
 import { supabase } from '../supabaseClient';
 
 export default function AuthLogin({ onLoginSuccess }) {
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    if (!email || !password) {
-      return setError('Please enter both email and password.');
+    if (!identifier.trim() || !password.trim()) {
+      return setError('Please enter both your Email / Username and Password.');
     }
 
     setLoading(true);
     setError('');
 
+    // If user entered username (e.g. "rashid"), append domain if no "@"
+    let emailToUse = identifier.trim();
+    if (!emailToUse.includes('@')) {
+      emailToUse = `${emailToUse.toLowerCase()}@ethnicwear.com`;
+    }
+
     try {
       const { data, error: authErr } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
+        email: emailToUse,
         password: password.trim()
       });
 
@@ -27,20 +33,12 @@ export default function AuthLogin({ onLoginSuccess }) {
 
       const user = data.user;
       if (user) {
-        // Fetch user profile role
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', user.id)
-          .single();
-
-        const role = profile ? profile.role : 'Owner';
         if (onLoginSuccess) {
-          onLoginSuccess(user, role, profile);
+          onLoginSuccess(user);
         }
       }
     } catch (err) {
-      setError(err.message || 'Login failed. Please check your credentials.');
+      setError(err.message || 'Login failed. Please check your email/username and password.');
     } finally {
       setLoading(false);
     }
@@ -105,14 +103,14 @@ export default function AuthLogin({ onLoginSuccess }) {
         <form onSubmit={handleLogin}>
           <div className="form-group">
             <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-              <Mail size={15} color="var(--primary)" /> Email Address *
+              <Mail size={15} color="var(--primary)" /> Email or Username *
             </label>
             <input
-              type="email"
+              type="text"
               className="form-input"
-              placeholder="e.g. admin@ethnicwear.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              placeholder="e.g. admin@ethnicwear.com or rashid"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
               required
             />
           </div>
@@ -141,7 +139,7 @@ export default function AuthLogin({ onLoginSuccess }) {
               <span>Signing In...</span>
             ) : (
               <>
-                <span>Sign In to Dashboard</span>
+                <span>Sign In to Workspace</span>
                 <ArrowRight size={18} />
               </>
             )}
@@ -161,7 +159,7 @@ export default function AuthLogin({ onLoginSuccess }) {
           gap: '0.4rem'
         }}>
           <ShieldCheck size={14} color="#10b981" />
-          <span>Secured with Supabase Auth & PostgreSQL RLS</span>
+          <span>Role-Based Access Control • Supabase Auth</span>
         </div>
       </div>
     </div>
