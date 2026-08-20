@@ -1,6 +1,10 @@
-import React, { useState } from 'react';
-import { Users, Plus, Phone, Briefcase, Trash2, AlertCircle, CheckCircle, Mail, Lock, Shield, UserCheck, Key } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Users, Plus, Phone, Briefcase, Trash2, AlertCircle, CheckCircle, Mail, Lock, Shield, UserCheck, Key, RefreshCw } from 'lucide-react';
+import { createClient } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
+
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
 export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
   const [activeSubTab, setActiveSubTab] = useState('karigars'); // 'karigars' or 'coordinators'
@@ -33,7 +37,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
     }
   };
 
-  React.useEffect(() => {
+  useEffect(() => {
     fetchCoordinators();
   }, []);
 
@@ -53,8 +57,8 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
     if (!name.trim()) return setError('Full name is required');
     if (!contactNumber.trim()) return setError('Phone / Contact number is required');
 
-    // Auto-generate a clean login email if user left it blank or typed a handle
-    let loginEmail = email.trim();
+    // Auto-generate clean login email if not provided
+    let loginEmail = email.trim().toLowerCase();
     if (!loginEmail) {
       const sanitized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
       loginEmail = `${sanitized}@ethnicwear.com`;
@@ -67,37 +71,56 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
     setSuccessMsg('');
 
     try {
-      if (isSupabaseConfigured) {
-        // 1. Call RPC function fn_create_team_user if available
-        const { data: rpcData, error: rpcErr } = await supabase.rpc('fn_create_team_user', {
-          p_email: loginEmail,
-          p_password: loginPassword,
-          p_name: name.trim(),
-          p_phone: contactNumber.trim(),
-          p_role: userRoleToAdd
+      if (isSupabaseConfigured && supabaseUrl && supabaseAnonKey) {
+        // Create an isolated standalone client to register the Auth User in Supabase without disturbing admin session
+        const tempClient = createClient(supabaseUrl, supabaseAnonKey, {
+          auth: {
+            persistSession: false,
+            autoRefreshToken: false,
+            detectSessionInUrl: false
+          }
         });
 
-        if (rpcErr) {
-          console.warn('RPC create user note, using direct table fallback:', rpcErr);
-
-          // Fallback 1: Create profile and karigar record directly
-          if (userRoleToAdd === 'Karigar') {
-            const { data: newK, error: kErr } = await supabase
-              .from('karigars')
-              .insert([{ name: name.trim(), contact_number: contactNumber.trim() }])
-              .select()
-              .single();
-            if (kErr) throw kErr;
-          } else {
-            const { error: profErr } = await supabase
-              .from('profiles')
-              .insert([{ name: name.trim(), phone: contactNumber.trim(), role: 'Coordinator' }]);
-            if (profErr) throw profErr;
+        // 1. Create Auth User in Supabase Auth (auth.users)
+        const { data: authData, error: authErr } = await tempClient.auth.signUp({
+          email: loginEmail,
+          password: loginPassword,
+          options: {
+            data: {
+              name: name.trim(),
+              role: userRoleToAdd,
+              phone: contactNumber.trim()
+            }
           }
+        });
+
+        if (authErr) {
+          throw new Error(`Supabase Auth Error: ${authErr.message}`);
+        }
+
+        const newUserId = authData.user?.id;
+
+        // 2. Insert / Upsert into public.profiles
+        if (newUserId) {
+          await supabase.from('profiles').upsert({
+            id: newUserId,
+            name: name.trim(),
+            role: userRoleToAdd,
+            phone: contactNumber.trim()
+          });
+        }
+
+        // 3. If Karigar, insert into public.karigars
+        if (userRoleToAdd === 'Karigar') {
+          await supabase.from('karigars').insert([{
+            name: name.trim(),
+            contact_number: contactNumber.trim(),
+            user_id: newUserId || null
+          }]);
         }
       }
 
-      setSuccessMsg(`✅ ${userRoleToAdd} "${name}" created! Login Email: ${loginEmail} | Password: ${loginPassword}`);
+      setSuccessMsg(`✅ ${userRoleToAdd} "${name}" successfully registered in Supabase Auth!\n📧 Email: ${loginEmail}\n🔑 Password: ${loginPassword}`);
       setName('');
       setContactNumber('');
       setEmail('');
@@ -105,7 +128,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
       if (onKarigarsUpdate) onKarigarsUpdate();
       fetchCoordinators();
     } catch (err) {
-      setError(err.message || 'Error creating user account');
+      setError(err.message || 'Error creating user account in Supabase Auth');
     } finally {
       setLoading(false);
     }
@@ -132,7 +155,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
             <Users color="var(--primary)" size={24} />
             <span>Team & User Login Management</span>
           </div>
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button className="btn btn-primary" onClick={() => openAddModal('Karigar')}>
               <Plus size={16} /> Add Karigar
             </button>
@@ -142,7 +165,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
           </div>
         </div>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-          Create and manage your workshop team. When you register Karigars and Coordinators here, they receive direct login credentials to log into their specific workspace.
+          Register your workshop team here. Each registered member gets an official account in Supabase Auth to log in to their assigned workspace.
         </p>
 
         {/* Sub-tab navigation */}
@@ -163,8 +186,9 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
       </div>
 
       {successMsg && (
-        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.875rem 1rem', borderRadius: '0.625rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '600' }}>
-          <CheckCircle size={18} /> {successMsg}
+        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.875rem 1rem', borderRadius: '0.625rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontWeight: '600', whiteSpace: 'pre-line' }}>
+          <CheckCircle size={18} style={{ marginTop: '0.2rem', flexShrink: 0 }} />
+          <span>{successMsg}</span>
         </div>
       )}
 
@@ -176,7 +200,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
               <Users size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
               <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Karigars Registered Yet</h3>
               <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1rem' }}>
-                Register your karigars so they can be assigned garments in Design Master (BOM) and receive orders.
+                Register your karigars so they can log into their 3-step mobile screen and receive orders.
               </p>
               <button className="btn btn-primary" onClick={() => openAddModal('Karigar')}>
                 <Plus size={16} /> Add First Karigar
@@ -208,11 +232,11 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
                     <Mail size={14} color="var(--accent)" />
-                    <span>Login: <strong style={{ color: 'var(--text-main)' }}>{k.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@ethnicwear.com</strong></span>
+                    <span>Login Email: <strong style={{ color: 'var(--text-main)' }}>{k.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@ethnicwear.com</strong></span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
                     <Briefcase size={14} color="#10b981" />
-                    <span>Role: <strong style={{ color: '#10b981' }}>Artisan (Exclusive Screen)</strong></span>
+                    <span>Role: <strong style={{ color: '#10b981' }}>Artisan (Exclusive Mobile Screen)</strong></span>
                   </div>
                 </div>
               </div>
@@ -268,7 +292,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
         <div className="modal-overlay">
           <div className="modal-card">
             <div className="modal-header">
-              <h3 className="modal-title">Add New {userRoleToAdd}</h3>
+              <h3 className="modal-title">Register New {userRoleToAdd} in Supabase Auth</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowModal(false)}>✕</button>
             </div>
 
@@ -322,7 +346,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
                   required
                 />
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'block', marginTop: '0.25rem' }}>
-                  This email is used by the {userRoleToAdd.toLowerCase()} to log in to the software.
+                  This email will be created directly in <strong>Supabase Auth (auth.users)</strong> for logging in.
                 </span>
               </div>
 
@@ -343,7 +367,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '1.5rem' }}>
                 <button type="button" className="btn btn-secondary" onClick={() => setShowModal(false)}>Cancel</button>
                 <button type="submit" className="btn btn-primary" disabled={loading}>
-                  {loading ? 'Creating Account...' : `Save & Register ${userRoleToAdd}`}
+                  {loading ? 'Creating in Supabase Auth...' : `Save & Register ${userRoleToAdd}`}
                 </button>
               </div>
             </form>

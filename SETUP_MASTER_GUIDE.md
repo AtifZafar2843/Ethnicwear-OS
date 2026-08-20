@@ -1,16 +1,24 @@
 # 📖 EthnicWear OS — Master Setup, Supabase Configuration & Operations Guide
 
-Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, log in as Admin, create Karigar & Coordinator accounts directly inside the app, upload design photos from your machine, and operate your manufacturing workflow step-by-step.
+Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, disable email verification for instant Karigar logins, create Karigar & Coordinator accounts directly inside the app, and operate your manufacturing workflow.
 
 ---
 
-## ⚡ STEP 1: Update Your Existing Supabase Project (SQL Queries)
+## ⚡ STEP 1: Supabase Authentication Setting (Crucial for Instant Login)
 
-Follow these steps to update your existing Supabase database without any errors:
+1. Open your Supabase Project: **[https://supabase.com](https://supabase.com)**
+2. In left sidebar, click **Authentication** (🔐 icon) → **Providers** → Click **Email**.
+3. Under Email configuration:
+   - Turn **"Confirm email"** to **OFF** (Disabled).
+   - Click **Save**.
+   *(Yeh karne se jab bhi aap app me naya karigar banayenge, wo bina kisi verification link ke turant login kar payega!)*
 
-1. Open **[https://supabase.com](https://supabase.com)** and navigate to your existing project.
-2. In the left sidebar, click **SQL Editor** (icon: `>_`) → Click **"+ New Query"**.
-3. Copy & paste the following 3 SQL queries in order and click **"Run"** for each:
+---
+
+## ⚡ STEP 2: Update Your Existing Supabase Project (SQL Queries)
+
+In Supabase left sidebar, click **SQL Editor** (icon: `>_`) → Click **"+ New Query"**.
+Copy & paste the following 3 SQL queries in order and click **"Run"** for each:
 
 ---
 
@@ -274,55 +282,43 @@ CREATE POLICY "Allow all access to dispatch" ON public.dispatch FOR ALL USING (T
 
 ---
 
-### 🔹 Query 3: Add Stored Procedures & Team User Registration (Copy & Run)
+### 🔹 Query 3: Add Stored Procedures & User Auth Trigger (Copy & Run)
 - Click **"+ New Query"**. Copy & paste:
 
 ```sql
-CREATE OR REPLACE FUNCTION public.fn_create_team_user(
-  p_email TEXT,
-  p_password TEXT,
-  p_name TEXT,
-  p_phone TEXT,
-  p_role TEXT
-)
-RETURNS JSON AS $$
+-- Trigger to auto-create profile and karigar row whenever a user is created
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
 DECLARE
-  v_user_id UUID;
-  v_karigar_id BIGINT;
+  v_role TEXT;
+  v_name TEXT;
+  v_phone TEXT;
 BEGIN
-  SELECT id INTO v_user_id FROM public.profiles WHERE phone = p_phone OR name = p_name;
+  v_role := COALESCE(NEW.raw_user_meta_data->>'role', 'Karigar');
+  v_name := COALESCE(NEW.raw_user_meta_data->>'name', SPLIT_PART(NEW.email, '@', 1));
+  v_phone := NEW.raw_user_meta_data->>'phone';
 
-  IF v_user_id IS NULL THEN
-    v_user_id := gen_random_uuid();
-    
-    INSERT INTO public.profiles (id, name, role, phone)
-    VALUES (v_user_id, p_name, p_role, p_phone)
-    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, role = EXCLUDED.role, phone = EXCLUDED.phone;
-  ELSE
-    UPDATE public.profiles SET name = p_name, role = p_role, phone = p_phone WHERE id = v_user_id;
+  INSERT INTO public.profiles (id, name, role, phone)
+  VALUES (NEW.id, v_name, v_role, v_phone)
+  ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    role = EXCLUDED.role,
+    phone = EXCLUDED.phone;
+
+  IF v_role = 'Karigar' THEN
+    INSERT INTO public.karigars (name, contact_number, user_id)
+    VALUES (v_name, v_phone, NEW.id)
+    ON CONFLICT DO NOTHING;
   END IF;
 
-  IF p_role = 'Karigar' THEN
-    SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE user_id = v_user_id OR name = p_name;
-    IF v_karigar_id IS NULL THEN
-      INSERT INTO public.karigars (name, contact_number, user_id)
-      VALUES (p_name, p_phone, v_user_id)
-      RETURNING karigar_id INTO v_karigar_id;
-    ELSE
-      UPDATE public.karigars SET name = p_name, contact_number = p_phone, user_id = v_user_id WHERE karigar_id = v_karigar_id;
-    END IF;
-  END IF;
-
-  RETURN json_build_object(
-    'user_id', v_user_id,
-    'karigar_id', v_karigar_id,
-    'name', p_name,
-    'role', p_role,
-    'email', p_email,
-    'message', 'Team member registered successfully'
-  );
+  RETURN NEW;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
 
 CREATE OR REPLACE FUNCTION public.fn_add_karigar(
@@ -512,31 +508,22 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 ---
 
-## 👤 STEP 2: Creating Users & Logins in Supabase
+## 👤 STEP 3: Create Admin / Owner User in Supabase
 
-### A. Admin / Owner User
 1. Supabase left menu → **Authentication** (🔐) → **Users**.
 2. Click **"Add User"** → **"Create User"**.
 3. Email: `admin@ethnicwear.com` | Password: `your-admin-password`
-4. In SQL Editor, ensure profile has Owner role:
+4. Click **Create User**.
+5. In SQL Editor, run this 1-line query to grant Owner permissions:
 ```sql
 INSERT INTO public.profiles (id, name, role, phone)
 SELECT id, 'Admin Owner', 'Owner', '+91 99999 00000' FROM auth.users WHERE email = 'admin@ethnicwear.com'
 ON CONFLICT (id) DO UPDATE SET role = 'Owner';
 ```
 
-### B. Karigar & Coordinator Users
-You can create Karigars and Coordinators **directly from inside the software**!
-- In the app, go to **"Team & Logins"** tab.
-- Click **"+ Add Karigar"** or **"+ Add Coordinator"**.
-- Enter Name, Phone, Login Email (e.g. `rashid@ethnicwear.com`), and Password (`karigar123`).
-- To allow them to log in directly via Supabase Auth:
-  - In Supabase Auth → Users → Create User with the same email and password.
-  - When they sign in on their phone, the app automatically identifies their role and locks them into their **exclusive mobile workspace**!
-
 ---
 
-## 🖼️ STEP 3: Storage Bucket Creation (For Local Photo Uploads)
+## 🖼️ STEP 4: Storage Bucket Creation (For Local Photo Uploads)
 
 1. Supabase left menu → **Storage** (🪣) → **New Bucket**.
 2. Bucket Name: `ethnicwear-assets`
@@ -545,23 +532,23 @@ You can create Karigars and Coordinators **directly from inside the software**!
 
 ---
 
-## 🧪 STEP 4: Live Step-by-Step Operations Checklist
+## 🧪 STEP 5: Adding Karigars Inside the Software & Testing Login
 
-Start the client app (`npm run dev` inside `client` directory) and open `http://localhost:5173`:
-
-1. **Sign In**: Log in using your Admin credentials.
-2. **Add Team**: Tab **"Team & Logins"** → Add your Karigars (*Rashid Khan*, *Vibhor Sharma*).
-3. **Add Stock**: Tab **"Stock & Inventory"** → Add *Cambric Cotton 60x60 (500m)* & *Cotton Crochet Lace (300m)*.
-4. **Create Design with Local Photo**: Tab **"Design Master (BOM)"** → Click "+ Create New Design" → **Browse & select a photo from your computer/mobile gallery** → Define garment components (Kurti → Rashid, Bottom → Vibhor).
-5. **Place Order**: Tab **"Orders & Kitting"** → Create 100 pcs order. Verify line items auto-split!
-6. **Issue Fabric & Kitting**: Click **"Issue Fabric / Kitting"** → Enter `250m` → Check expected pieces auto-calculation (`250m ÷ 2.5m = 100 pcs`). Complete Kitting checklist items.
-7. **Karigar Isolated Mobile Screen**: 
-   - Log in as Karigar (or use Admin Simulate View) → See ONLY assigned jobs.
-   - Step 1: Tap *Fabric Received*.
-   - Step 2: Tap *Start Fabrication* (Take/Upload dyeing sample photo).
-   - Step 3: Tap *Packing Done* → Declare leftover fabric return (e.g. 4.5m credited back to inventory).
-8. **QC & Dispatch**: Receive completed pieces → Spot QC check → Record Dispatch.
-9. **Owner Dashboard**: View live delivery metrics, pending alerts, and Dual Delay Timers!
+1. Start the client app (`npm run dev` in `client` folder) and open `http://localhost:5173`.
+2. Log in using your **Admin** Email & Password.
+3. Go to **"Team & Logins"** tab → Click **"+ Add Karigar"**:
+   - Karigar Name: `Rashid Khan`
+   - Phone: `+91 98765 43213`
+   - Login Email: `rashid@ethnicwear.com`
+   - Login Password: `karigar123`
+   - Click **"Save & Register Karigar"**.
+   *(Yeh automatically Supabase Auth ke `auth.users` me registered user bana dega!)*
+4. Supabase Dashboard → **Authentication** → **Users** me jaakar check karein — **Rashid Khan** user immediately dikhega!
+5. App me **Log Out** button dabayein.
+6. Login screen par enter karein:
+   - Email: `rashid@ethnicwear.com`
+   - Password: `karigar123`
+7. **Result**: Rashid Khan immediately login ho jayega aur use **sirf aur sirf apna 3-step mobile workspace** dikhega, dusre karigars ya admin tabs completely hidden rahenge!
 
 ---
 *EthnicWear OS — Master Setup & Operating Manual*
