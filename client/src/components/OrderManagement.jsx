@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ShoppingBag, Plus, Edit2, AlertCircle, Scissors, History, RefreshCw, UserPlus, CheckCircle } from 'lucide-react';
+import { ShoppingBag, Plus, Edit2, AlertCircle, Scissors, History, RefreshCw, UserPlus, CheckCircle, AlertTriangle, XCircle, CheckCircle2 } from 'lucide-react';
 import FabricIssueModal from './FabricIssueModal';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
@@ -30,17 +30,19 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [actionSuccess, setActionSuccess] = useState('');
 
   const fetchOrders = async () => {
     try {
       if (isSupabaseConfigured) {
-        const [resOrders, resLines, resParties, resDesigns, resDesignItems, resKarigars] = await Promise.all([
+        const [resOrders, resLines, resParties, resDesigns, resDesignItems, resKarigars, resIssues] = await Promise.all([
           supabase.from('orders').select('*').order('order_date', { ascending: false }),
           supabase.from('order_line_items').select('*'),
           supabase.from('parties').select('*'),
           supabase.from('designs').select('*'),
           supabase.from('design_items').select('*'),
-          supabase.from('karigars').select('*')
+          supabase.from('karigars').select('*'),
+          supabase.from('fabric_issue').select('*')
         ]);
 
         const ordersList = resOrders.data || [];
@@ -49,6 +51,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         const designsList = resDesigns.data || [];
         const designItemsList = resDesignItems.data || [];
         const karigarsList = resKarigars.data || [];
+        const issuesList = resIssues.data || [];
 
         const formatted = ordersList.map(o => {
           const party = partiesList.find(p => p.party_id === o.party_id);
@@ -58,12 +61,24 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
             .map(l => {
               const di = designItemsList.find(ditem => ditem.design_item_id === l.design_item_id) || {};
               const k = karigarsList.find(kar => kar.karigar_id === l.karigar_id) || {};
+              const itemIssues = issuesList.filter(iss => iss.line_item_id === l.line_item_id);
+              
+              const perPiece = di.fabric_qty_per_piece || 1;
+              const totalRequired = (l.qty_ordered || 0) * perPiece;
+              const alreadyIssued = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
+              const pendingMeters = Math.max(0, totalRequired - alreadyIssued);
+              const isPartiallyIssued = alreadyIssued > 0 && pendingMeters > 0 && l.status !== 'Fabric Fully Issued';
+
               return {
                 ...l,
                 item_name: di.item_name || 'Garment Component',
                 fabric_type: di.fabric_type || 'Fabric',
-                fabric_qty_per_piece: di.fabric_qty_per_piece || 1,
-                karigar_name: k.name || 'Unassigned'
+                fabric_qty_per_piece: perPiece,
+                karigar_name: k.name || 'Unassigned',
+                total_fabric_required: totalRequired,
+                total_fabric_issued: alreadyIssued,
+                pending_fabric_meters: pendingMeters,
+                is_partially_issued: isPartiallyIssued
               };
             });
 
@@ -131,7 +146,6 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
           const year = new Date().getFullYear();
           const orderId = `ORD-${year}-${Date.now().toString().slice(-3)}`;
 
-          // 1. Create order
           const { error: oErr } = await supabase.from('orders').insert([{
             order_id: orderId,
             job_type: jobType,
@@ -144,7 +158,6 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
           }]);
           if (oErr) throw oErr;
 
-          // 2. Fetch design items to split line items
           const { data: dItems } = await supabase.from('design_items').select('*').eq('design_id', parseInt(designId));
           if (dItems && dItems.length > 0) {
             const lineItemsToInsert = dItems.map(di => ({
@@ -166,6 +179,47 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
       setError(err.message || 'Failed to create order');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCloseFabricIssue = async (lineItem) => {
+    if (!window.confirm(`Are you sure you want to CLOSE fabric issue for ${lineItem.item_name} and WAIVE the remaining ${lineItem.pending_fabric_meters} meters?\n\nTarget quantity will be adjusted to ~${Math.floor(lineItem.total_fabric_issued / lineItem.fabric_qty_per_piece)} pcs.`)) {
+      return;
+    }
+
+    try {
+      if (isSupabaseConfigured) {
+        const { error: rpcErr } = await supabase.rpc('fn_close_fabric_issue', {
+          p_line_item_id: lineItem.line_item_id
+        });
+
+        if (rpcErr) {
+          console.warn('RPC note, executing manual fallback:', rpcErr);
+
+          const expectedPcs = Math.floor(lineItem.total_fabric_issued / lineItem.fabric_qty_per_piece);
+          await supabase.from('order_line_items').update({
+            status: 'Fabric Fully Issued',
+            current_stage: 'Fabric Fully Issued',
+            qty_ordered: expectedPcs
+          }).eq('line_item_id', lineItem.line_item_id);
+
+          await supabase.from('fabric_issue').update({ is_partial: false }).eq('line_item_id', lineItem.line_item_id);
+
+          await supabase.from('order_edit_history').insert([{
+            order_id: lineItem.order_id,
+            field_changed: 'Fabric Issue Closed',
+            old_value: `${lineItem.total_fabric_required}m required`,
+            new_value: `${lineItem.total_fabric_issued}m issued (waived remaining ${lineItem.pending_fabric_meters}m). Target: ${expectedPcs} pcs`,
+            changed_by: 'Coordinator'
+          }]);
+        }
+      }
+
+      setActionSuccess(`✅ Fabric issue closed for ${lineItem.item_name}. Remaining ${lineItem.pending_fabric_meters}m waived.`);
+      setTimeout(() => setActionSuccess(''), 4000);
+      fetchOrders();
+    } catch (err) {
+      alert(`Error closing fabric issue: ${err.message}`);
     }
   };
 
@@ -214,6 +268,9 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
     }
   };
 
+  // Count total orders with pending fabric
+  const pendingFabricLineItems = orders.flatMap(o => o.items || []).filter(i => i.is_partially_issued);
+
   return (
     <div>
       {/* Header Card */}
@@ -228,9 +285,32 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
           </button>
         </div>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-          Orders automatically split into line items per karigar based on the Design Master (BOM). Issue fabric, calculate expected piece yields, and enforce kitting checklist gates.
+          Orders split into line items per karigar. Supports multi-tranche fabric issue, pending fabric tracking, expected piece calculations, and forced kitting gates.
         </p>
       </div>
+
+      {actionSuccess && (
+        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem 1rem', borderRadius: '0.5rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '600' }}>
+          <CheckCircle2 size={18} /> {actionSuccess}
+        </div>
+      )}
+
+      {/* Pending Fabric Issue Banner (if any) */}
+      {pendingFabricLineItems.length > 0 && (
+        <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a', marginBottom: '1.25rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#92400e', fontWeight: '700', marginBottom: '0.5rem' }}>
+            <AlertTriangle size={18} color="#d97706" />
+            <span>ATTENTION: {pendingFabricLineItems.length} Component(s) Have Pending Fabric To Issue</span>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.85rem' }}>
+            {pendingFabricLineItems.map(item => (
+              <span key={item.line_item_id} style={{ background: 'white', padding: '0.35rem 0.65rem', borderRadius: '0.375rem', border: '1px solid #fde68a', color: '#78350f' }}>
+                <strong>{item.order_id} ({item.item_name})</strong>: {item.total_fabric_issued}m issued / <strong style={{ color: '#b45309' }}>{item.pending_fabric_meters}m Pending</strong>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Orders List */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
@@ -256,7 +336,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
                     <span className="badge badge-fabrication">{order.status}</span>
                   </div>
                   <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                    Party: <strong style={{ color: 'var(--text-main)' }}>{order.party_name}</strong> | Design: <strong>{order.design_name}</strong> | Total: <strong>{order.total_qty} pcs</strong>
+                    Party: <strong style={{ color: 'var(--text-main)' }}>{order.party_name}</strong> | Design: <strong>{order.design_name}</strong> | Total: <strong>{order.total_qty} pcs</strong> | Delivery: <strong>{order.expected_delivery}</strong>
                   </div>
                 </div>
 
@@ -270,7 +350,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
               {/* Line Items Split Per Karigar */}
               <div>
                 <h4 style={{ fontSize: '0.775rem', fontWeight: '700', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-                  Line Items Split Per Karigar & Fabric Kitting Gate
+                  Garment Components & Multi-Tranche Fabric Status
                 </h4>
 
                 <div className="table-container">
@@ -280,29 +360,64 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
                         <th>Garment Component</th>
                         <th>Assigned Karigar</th>
                         <th>Target Qty</th>
-                        <th>Fabric Type</th>
-                        <th>Current Status</th>
+                        <th>Fabric Breakdown</th>
+                        <th>Fabric Status</th>
                         <th>Action</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {order.items?.map((item) => (
-                        <tr key={item.line_item_id}>
-                          <td style={{ fontWeight: '700' }}>{item.item_name}</td>
-                          <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
-                          <td>{item.qty_ordered} pcs</td>
-                          <td>{item.fabric_type} ({item.fabric_qty_per_piece}m/pc)</td>
-                          <td><span className="badge badge-issued">{item.status}</span></td>
-                          <td>
-                            <button
-                              className="btn btn-primary btn-sm"
-                              onClick={() => setSelectedLineItemForIssue(item)}
-                            >
-                              <Scissors size={14} /> Issue Fabric / Kitting
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {order.items?.map((item) => {
+                        const hasNoIssue = item.total_fabric_issued === 0;
+                        const isPartial = item.is_partially_issued;
+                        const isFullyIssued = item.total_fabric_issued > 0 && !isPartial;
+
+                        return (
+                          <tr key={item.line_item_id}>
+                            <td style={{ fontWeight: '700' }}>{item.item_name}</td>
+                            <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
+                            <td>{item.qty_ordered} pcs</td>
+                            <td style={{ fontSize: '0.825rem' }}>
+                              <div>{item.fabric_type} ({item.fabric_qty_per_piece}m/pc)</div>
+                              <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.15rem' }}>
+                                Req: <strong>{item.total_fabric_required}m</strong> | Issued: <strong style={{ color: '#16a34a' }}>{item.total_fabric_issued}m</strong>
+                                {item.pending_fabric_meters > 0 && isPartial && (
+                                  <span style={{ color: '#b45309', fontWeight: '700' }}> | Pending: {item.pending_fabric_meters}m</span>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              {hasNoIssue && <span className="badge badge-pending">Fabric Not Issued</span>}
+                              {isPartial && (
+                                <span className="badge" style={{ background: '#fef3c7', color: '#b45309' }}>
+                                  ⚠️ Partial ({item.total_fabric_issued}m / {item.pending_fabric_meters}m Pending)
+                                </span>
+                              )}
+                              {isFullyIssued && <span className="badge badge-packed">✓ Fabric Issued ({item.total_fabric_issued}m)</span>}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                <button
+                                  className={`btn btn-sm ${isPartial ? 'btn-warning' : 'btn-primary'}`}
+                                  onClick={() => setSelectedLineItemForIssue(item)}
+                                >
+                                  <Scissors size={14} /> {isPartial ? `Issue Remaining (${item.pending_fabric_meters}m)` : hasNoIssue ? 'Issue Fabric / Kitting' : 'View / Issue More'}
+                                </button>
+
+                                {isPartial && (
+                                  <button
+                                    className="btn btn-secondary btn-sm"
+                                    style={{ color: '#b91c1c' }}
+                                    title="Close fabric issue and waive remaining meters"
+                                    onClick={() => handleCloseFabricIssue(item)}
+                                  >
+                                    <XCircle size={14} /> Close Issue (Waive {item.pending_fabric_meters}m)
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -449,7 +564,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
                       <span>{new Date(log.timestamp).toLocaleString()}</span>
                     </div>
                     <div style={{ marginTop: '0.25rem', fontWeight: '700' }}>{log.field_changed}</div>
-                    <div style={{ color: 'var(--text-muted)' }}>New Value: {log.new_value}</div>
+                    <div style={{ color: 'var(--text-muted)' }}>Details: {log.new_value}</div>
                   </div>
                 ))}
               </div>

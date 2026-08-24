@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors } from 'lucide-react';
+import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors, Layers, ArrowRight } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
-export default function OwnerDashboard({ API_BASE }) {
+export default function OwnerDashboard() {
   const [stats, setStats] = useState({
-    counts: { pending: 0, in_progress: 0, delivered: 0 },
+    counts: { pending: 0, in_progress: 0, delivered: 0, pending_fabric_issues: 0 },
     karigar_load: [],
     active_line_items_with_timers: [],
+    pending_fabric_items: [],
     alerts: [],
     stock_production_snapshot: []
   });
@@ -22,7 +23,7 @@ export default function OwnerDashboard({ API_BASE }) {
         const today = new Date();
 
         // Fetch parallel Supabase tables
-        const [resOrders, resLineItems, resKarigars, resDyeing, resProcurement, resParties, resDesigns, resDesignItems] = await Promise.all([
+        const [resOrders, resLineItems, resKarigars, resDyeing, resProcurement, resParties, resDesigns, resDesignItems, resIssues] = await Promise.all([
           supabase.from('orders').select('*'),
           supabase.from('order_line_items').select('*'),
           supabase.from('karigars').select('*'),
@@ -30,7 +31,8 @@ export default function OwnerDashboard({ API_BASE }) {
           supabase.from('fabric_procurement').select('*, stock_items(name)').eq('status', 'Pending'),
           supabase.from('parties').select('*'),
           supabase.from('designs').select('*'),
-          supabase.from('design_items').select('*')
+          supabase.from('design_items').select('*'),
+          supabase.from('fabric_issue').select('*')
         ]);
 
         const orders = resOrders.data || [];
@@ -41,6 +43,7 @@ export default function OwnerDashboard({ API_BASE }) {
         const parties = resParties.data || [];
         const designs = resDesigns.data || [];
         const designItems = resDesignItems.data || [];
+        const issues = resIssues.data || [];
 
         setDyeingApprovals(dyeing.map(da => {
           const li = lineItems.find(l => l.line_item_id === da.line_item_id) || {};
@@ -56,8 +59,38 @@ export default function OwnerDashboard({ API_BASE }) {
 
         // Counts
         const pending = orders.filter(o => !['Closed', 'Dispatched'].includes(o.status)).length;
-        const inProgress = lineItems.filter(l => ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'QC Failed'].includes(l.status)).length;
+        const inProgress = lineItems.filter(l => ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'QC Failed', 'Fabric Partially Issued', 'Fabric Received'].includes(l.status)).length;
         const delivered = orders.filter(o => ['Closed', 'Dispatched'].includes(o.status)).length;
+
+        // Pending fabric tracking
+        const pendingFabricList = [];
+        lineItems.forEach(l => {
+          if (!['Closed', 'Dispatched'].includes(l.status)) {
+            const di = designItems.find(d => d.design_item_id === l.design_item_id) || {};
+            const k = karigars.find(kar => kar.karigar_id === l.karigar_id) || {};
+            const order = orders.find(o => o.order_id === l.order_id) || {};
+            const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
+            
+            const perPiece = di.fabric_qty_per_piece || 1;
+            const totalRequired = (l.qty_ordered || 0) * perPiece;
+            const alreadyIssued = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
+            const pendingMeters = Math.max(0, totalRequired - alreadyIssued);
+
+            if (alreadyIssued > 0 && pendingMeters > 0 && l.status !== 'Fabric Fully Issued') {
+              pendingFabricList.push({
+                line_item_id: l.line_item_id,
+                order_id: l.order_id,
+                item_name: di.item_name || 'Component',
+                karigar_name: k.name || 'Karigar',
+                fabric_type: di.fabric_type || 'Fabric',
+                total_required: totalRequired,
+                already_issued: alreadyIssued,
+                pending_meters: pendingMeters,
+                expected_delivery: order.expected_delivery
+              });
+            }
+          }
+        });
 
         // Karigar Load
         const karigarLoad = karigars.map(k => {
@@ -80,6 +113,10 @@ export default function OwnerDashboard({ API_BASE }) {
             const di = designItems.find(ditem => ditem.design_item_id === l.design_item_id) || {};
             const karigar = karigars.find(k => k.karigar_id === l.karigar_id) || {};
             const party = parties.find(p => p.party_id === order.party_id);
+            const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
+            const alreadyIssued = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
+            const totalRequired = (l.qty_ordered || 0) * (di.fabric_qty_per_piece || 1);
+            const pendingMeters = Math.max(0, totalRequired - alreadyIssued);
 
             const createdDate = new Date(order.order_date || today);
             const orderAgeDays = Math.max(0, Math.floor((today - createdDate) / (1000 * 60 * 60 * 24)));
@@ -100,7 +137,10 @@ export default function OwnerDashboard({ API_BASE }) {
               item_name: di.item_name || 'Component',
               karigar_name: karigar.name || 'Unassigned',
               order_age_days: orderAgeDays,
-              fabric_to_karigar_age_days: fabricAgeDays
+              fabric_to_karigar_age_days: fabricAgeDays,
+              already_issued: alreadyIssued,
+              pending_meters: pendingMeters,
+              is_partially_issued: alreadyIssued > 0 && pendingMeters > 0 && l.status !== 'Fabric Fully Issued'
             };
           });
 
@@ -122,6 +162,15 @@ export default function OwnerDashboard({ API_BASE }) {
             type: 'dyeing_pending',
             title: 'Dyeing Sample Photos Pending',
             description: `${pendingDyeingCount} dyeing sample photo(s) awaiting your approval`
+          });
+        }
+
+        // Add alert for pending fabric issues
+        if (pendingFabricList.length > 0) {
+          alerts.push({
+            type: 'partial_fabric_pending',
+            title: `Partial Fabric Issued (${pendingFabricList.length} component(s) pending remaining fabric)`,
+            description: `${pendingFabricList.map(p => `${p.order_id} (${p.item_name}): ${p.pending_meters}m pending`).join(', ')}`
           });
         }
 
@@ -150,26 +199,13 @@ export default function OwnerDashboard({ API_BASE }) {
           });
 
         setStats({
-          counts: { pending, in_progress: inProgress, delivered },
+          counts: { pending, in_progress: inProgress, delivered, pending_fabric_issues: pendingFabricList.length },
           karigar_load: karigarLoad,
           active_line_items_with_timers: activeLineItems,
+          pending_fabric_items: pendingFabricList,
           alerts,
           stock_production_snapshot: stockSnapshot
         });
-      } else {
-        // Local mode fallback
-        try {
-          const [resStats, resDyeing] = await Promise.all([
-            fetch(`${API_BASE}/dashboard/stats`),
-            fetch(`${API_BASE}/dyeing-approvals`)
-          ]);
-          if (resStats.ok && resDyeing.ok) {
-            setStats(await resStats.json());
-            setDyeingApprovals(await resDyeing.json());
-          }
-        } catch (e) {
-          console.log('Local API backend server not connected');
-        }
       }
     } catch (err) {
       console.error('Error fetching dashboard stats:', err);
@@ -189,13 +225,6 @@ export default function OwnerDashboard({ API_BASE }) {
           .from('dyeing_approvals')
           .update({ status })
           .eq('approval_id', approvalId);
-        fetchStats();
-      } else {
-        await fetch(`${API_BASE}/dyeing-approvals/${approvalId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status })
-        });
         fetchStats();
       }
     } catch (err) {
@@ -218,7 +247,7 @@ export default function OwnerDashboard({ API_BASE }) {
   return (
     <div>
       {/* Executive Counts Row */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
         <div className="card" style={{ marginBottom: 0 }}>
           <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
             <span>PENDING ORDERS</span>
@@ -236,6 +265,16 @@ export default function OwnerDashboard({ API_BASE }) {
           </div>
           <div style={{ fontSize: '2.25rem', fontWeight: '800', color: 'var(--primary)' }}>
             {stats.counts.in_progress}
+          </div>
+        </div>
+
+        <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+            <span>PARTIAL FABRIC PENDING</span>
+            <Scissors color="#d97706" size={20} />
+          </div>
+          <div style={{ fontSize: '2.25rem', fontWeight: '800', color: '#d97706' }}>
+            {stats.counts.pending_fabric_issues}
           </div>
         </div>
 
@@ -264,6 +303,37 @@ export default function OwnerDashboard({ API_BASE }) {
               <div key={idx} style={{ background: 'white', padding: '0.65rem 0.875rem', borderRadius: '0.5rem', border: '1px solid #fecdd3', fontSize: '0.85rem' }}>
                 <strong style={{ color: '#9f1239' }}>{alert.title}: </strong>
                 <span>{alert.description}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Pending Fabric Issue Breakdown Card (if any) */}
+      {stats.pending_fabric_items.length > 0 && (
+        <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a' }}>
+          <h3 className="card-title" style={{ color: '#92400e' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Scissors size={20} color="#d97706" />
+              <span>Orders Waiting for 2nd Fabric Tranche ({stats.pending_fabric_items.length})</span>
+            </div>
+          </h3>
+          <p style={{ fontSize: '0.8rem', color: '#78350f', marginBottom: '0.875rem' }}>
+            These orders have received initial fabric, but still have pending meters remaining. You can issue the remaining fabric or close/waive the remainder in Orders & Kitting.
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '0.75rem' }}>
+            {stats.pending_fabric_items.map((item, idx) => (
+              <div key={idx} style={{ background: 'white', padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid #fde68a' }}>
+                <div style={{ fontWeight: '800', fontSize: '0.9rem', color: 'var(--text-main)' }}>
+                  {item.order_id} — {item.item_name}
+                </div>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                  Karigar: <strong style={{ color: 'var(--primary)' }}>{item.karigar_name}</strong> | Fabric: {item.fabric_type}
+                </div>
+                <div style={{ fontSize: '0.8rem', marginTop: '0.4rem', display: 'flex', justifyContent: 'space-between', background: '#fef3c7', padding: '0.3rem 0.5rem', borderRadius: '0.35rem' }}>
+                  <span>Issued: <strong>{item.already_issued}m</strong></span>
+                  <span style={{ color: '#b45309', fontWeight: '800' }}>Pending: {item.pending_meters}m</span>
+                </div>
               </div>
             ))}
           </div>
@@ -316,7 +386,7 @@ export default function OwnerDashboard({ API_BASE }) {
                   <th>Order & Component</th>
                   <th>Party / Pool</th>
                   <th>Karigar</th>
-                  <th>Status</th>
+                  <th>Status & Fabric</th>
                   <th>Order Age (Creation)</th>
                   <th>Fabric-to-Karigar Age</th>
                 </tr>
@@ -334,7 +404,13 @@ export default function OwnerDashboard({ API_BASE }) {
                       <td>{item.party_name}</td>
                       <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
                       <td>
-                        <span className="badge badge-issued">{item.status}</span>
+                        {item.is_partially_issued ? (
+                          <span className="badge" style={{ background: '#fef3c7', color: '#b45309' }}>
+                            ⚠️ Partial ({item.already_issued}m / {item.pending_meters}m Pend)
+                          </span>
+                        ) : (
+                          <span className="badge badge-issued">{item.status}</span>
+                        )}
                       </td>
 
                       {/* Timer 1: Order Age */}
@@ -368,7 +444,7 @@ export default function OwnerDashboard({ API_BASE }) {
         <h3 className="card-title">Karigar Workload Distribution</h3>
         {stats.karigar_load.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            No Karigars added yet. Add Karigars in the "Karigars & Team" tab!
+            No Karigars added yet. Add Karigars in the "Team & Logins" tab!
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
