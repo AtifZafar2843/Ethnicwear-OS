@@ -3,57 +3,42 @@
 -- PostgreSQL Stored Procedures (RPCs) for Business Logic
 -- ==========================================
 
--- 1. FUNCTION: Create / Register Team User (Karigar or Coordinator)
-CREATE OR REPLACE FUNCTION public.fn_create_team_user(
-  p_email TEXT,
-  p_password TEXT,
-  p_name TEXT,
-  p_phone TEXT,
-  p_role TEXT
-)
-RETURNS JSON AS $$
+-- Trigger to auto-create profile and karigar row whenever a user is created
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER AS $$
 DECLARE
-  v_user_id UUID;
-  v_karigar_id BIGINT;
+  v_role TEXT;
+  v_name TEXT;
+  v_phone TEXT;
 BEGIN
-  -- Check if profile exists with phone or name
-  SELECT id INTO v_user_id FROM public.profiles WHERE phone = p_phone OR name = p_name;
+  v_role := COALESCE(NEW.raw_user_meta_data->>'role', 'Karigar');
+  v_name := COALESCE(NEW.raw_user_meta_data->>'name', SPLIT_PART(NEW.email, '@', 1));
+  v_phone := NEW.raw_user_meta_data->>'phone';
 
-  IF v_user_id IS NULL THEN
-    v_user_id := gen_random_uuid();
-    
-    INSERT INTO public.profiles (id, name, role, phone)
-    VALUES (v_user_id, p_name, p_role, p_phone)
-    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, role = EXCLUDED.role, phone = EXCLUDED.phone;
-  ELSE
-    UPDATE public.profiles SET name = p_name, role = p_role, phone = p_phone WHERE id = v_user_id;
+  INSERT INTO public.profiles (id, name, role, phone)
+  VALUES (NEW.id, v_name, v_role, v_phone)
+  ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    role = EXCLUDED.role,
+    phone = EXCLUDED.phone;
+
+  IF v_role = 'Karigar' THEN
+    INSERT INTO public.karigars (name, contact_number, user_id)
+    VALUES (v_name, v_phone, NEW.id)
+    ON CONFLICT DO NOTHING;
   END IF;
 
-  -- If Karigar role, create/link karigar row
-  IF p_role = 'Karigar' THEN
-    SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE user_id = v_user_id OR name = p_name;
-    IF v_karigar_id IS NULL THEN
-      INSERT INTO public.karigars (name, contact_number, user_id)
-      VALUES (p_name, p_phone, v_user_id)
-      RETURNING karigar_id INTO v_karigar_id;
-    ELSE
-      UPDATE public.karigars SET name = p_name, contact_number = p_phone, user_id = v_user_id WHERE karigar_id = v_karigar_id;
-    END IF;
-  END IF;
-
-  RETURN json_build_object(
-    'user_id', v_user_id,
-    'karigar_id', v_karigar_id,
-    'name', p_name,
-    'role', p_role,
-    'email', p_email,
-    'message', 'Team member registered successfully'
-  );
+  RETURN NEW;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
--- 2. FUNCTION: Add Karigar (Safe RPC)
+
+-- 1. FUNCTION: Add Karigar (Safe RPC)
 CREATE OR REPLACE FUNCTION public.fn_add_karigar(
   p_name TEXT,
   p_contact_number TEXT
@@ -76,7 +61,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 3. FUNCTION: Create Order & Auto-Split Line Items
+-- 2. FUNCTION: Create Order & Auto-Split Line Items
 CREATE OR REPLACE FUNCTION public.fn_create_order(
   p_job_type TEXT,
   p_party_id BIGINT,
@@ -102,7 +87,6 @@ BEGIN
   v_seq := LPAD((v_cnt + 1)::TEXT, 3, '0');
   v_order_id := 'ORD-' || v_year || '-' || v_seq;
 
-  -- Insert Order
   INSERT INTO public.orders (
     order_id, job_type, party_id, source, design_id, total_qty, order_date, expected_delivery, status
   ) VALUES (
@@ -117,7 +101,6 @@ BEGIN
     'Order Received'
   );
 
-  -- Auto-split line items per design item
   FOR v_item IN SELECT * FROM public.design_items WHERE design_id = p_design_id LOOP
     INSERT INTO public.order_line_items (
       order_id, design_item_id, karigar_id, qty_ordered, status, current_stage
@@ -131,7 +114,6 @@ BEGIN
     );
   END LOOP;
 
-  -- Audit log
   INSERT INTO public.order_edit_history (
     order_id, field_changed, old_value, new_value, changed_by
   ) VALUES (
@@ -146,11 +128,12 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 4. FUNCTION: Fabric Issue, Expected Pieces, & Kitting Checklist Auto-Generation
+-- 3. FUNCTION: Fabric Issue, Expected Pieces, Kitting Checklist & Partial/Close Handling
 CREATE OR REPLACE FUNCTION public.fn_issue_fabric(
   p_line_item_id BIGINT,
   p_stock_item_id BIGINT,
-  p_quantity_issued NUMERIC
+  p_quantity_issued NUMERIC,
+  p_close_remaining BOOLEAN DEFAULT FALSE
 )
 RETURNS JSON AS $$
 DECLARE
@@ -159,10 +142,10 @@ DECLARE
   v_stock_item RECORD;
   v_total_required NUMERIC;
   v_expected_pieces NUMERIC;
+  v_total_issued_cumulative NUMERIC;
   v_issue_cnt INTEGER;
   v_issue_id TEXT;
   v_prev_issued NUMERIC;
-  v_new_cumulative NUMERIC;
   v_is_partial BOOLEAN;
   v_new_status TEXT;
   v_lace_needed NUMERIC;
@@ -178,18 +161,25 @@ BEGIN
     RAISE EXCEPTION 'Insufficient stock balance! Available: % %', v_stock_item.current_balance, v_stock_item.unit;
   END IF;
 
-  v_expected_pieces := FLOOR(p_quantity_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_prev_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
+  v_total_issued_cumulative := v_prev_issued + p_quantity_issued;
+  v_expected_pieces := FLOOR(v_total_issued_cumulative / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+
   SELECT COUNT(*) + 1 INTO v_issue_cnt FROM public.fabric_issue;
   v_issue_id := 'ISSUE-' || LPAD(v_issue_cnt::TEXT, 4, '0');
 
   v_total_required := v_line_item.qty_ordered * v_design_item.fabric_qty_per_piece;
-  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_prev_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
-
-  v_new_cumulative := v_prev_issued + p_quantity_issued;
-  v_is_partial := v_new_cumulative < v_total_required;
+  
+  IF p_close_remaining = TRUE THEN
+    v_is_partial := FALSE;
+    v_new_status := 'Fabric Fully Issued';
+  ELSE
+    v_is_partial := v_total_issued_cumulative < v_total_required;
+    v_new_status := CASE WHEN v_is_partial THEN 'Fabric Partially Issued' ELSE 'Fabric Fully Issued' END;
+  END IF;
 
   INSERT INTO public.fabric_issue (issue_id, line_item_id, stock_item_id, quantity_issued, expected_pieces, is_partial)
-  VALUES (v_issue_id, p_line_item_id, p_stock_item_id, p_quantity_issued, v_expected_pieces, v_is_partial);
+  VALUES (v_issue_id, p_line_item_id, p_stock_item_id, p_quantity_issued, FLOOR(p_quantity_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0)), v_is_partial);
 
   UPDATE public.stock_items SET current_balance = current_balance - p_quantity_issued WHERE stock_item_id = p_stock_item_id;
 
@@ -207,10 +197,73 @@ BEGIN
     VALUES (v_issue_id, v_design_item.other_trims, 1, FALSE);
   END IF;
 
-  v_new_status := CASE WHEN v_is_partial THEN 'Fabric Partially Issued' ELSE 'Fabric Fully Issued' END;
-  UPDATE public.order_line_items SET status = v_new_status, current_stage = v_new_status, fabric_issued_date = COALESCE(fabric_issued_date, NOW()) WHERE line_item_id = p_line_item_id;
+  -- Update line item status and if closed, update target pieces
+  IF p_close_remaining = TRUE AND v_expected_pieces > 0 THEN
+    UPDATE public.order_line_items 
+    SET status = v_new_status, 
+        current_stage = v_new_status, 
+        qty_ordered = v_expected_pieces,
+        fabric_issued_date = COALESCE(fabric_issued_date, NOW()) 
+    WHERE line_item_id = p_line_item_id;
 
-  RETURN json_build_object('issue_id', v_issue_id, 'expected_pieces', v_expected_pieces, 'is_partial', v_is_partial, 'message', 'Fabric issued successfully and Kitting Checklist generated');
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (v_line_item.order_id, 'Fabric Issue Closed', 'Required ' || v_total_required || 'm', 'Issued ' || v_total_issued_cumulative || 'm (Waived Remaining). Target updated to ' || v_expected_pieces || ' pcs', 'Coordinator');
+  ELSE
+    UPDATE public.order_line_items 
+    SET status = v_new_status, 
+        current_stage = v_new_status, 
+        fabric_issued_date = COALESCE(fabric_issued_date, NOW()) 
+    WHERE line_item_id = p_line_item_id;
+  END IF;
+
+  RETURN json_build_object(
+    'issue_id', v_issue_id, 
+    'expected_pieces', v_expected_pieces, 
+    'is_partial', v_is_partial, 
+    'total_issued', v_total_issued_cumulative,
+    'message', 'Fabric issued successfully'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
+-- 4. FUNCTION: Close Fabric Issue (Waive Remaining without issuing more)
+CREATE OR REPLACE FUNCTION public.fn_close_fabric_issue(
+  p_line_item_id BIGINT
+)
+RETURNS JSON AS $$
+DECLARE
+  v_line_item RECORD;
+  v_design_item RECORD;
+  v_total_issued NUMERIC;
+  v_expected_pieces NUMERIC;
+BEGIN
+  SELECT * INTO v_line_item FROM public.order_line_items WHERE line_item_id = p_line_item_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Line item not found'; END IF;
+
+  SELECT * INTO v_design_item FROM public.design_items WHERE design_item_id = v_line_item.design_item_id;
+
+  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_total_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
+  IF v_total_issued <= 0 THEN
+    RAISE EXCEPTION 'Cannot close issue: No fabric has been issued yet!';
+  END IF;
+
+  v_expected_pieces := FLOOR(v_total_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+
+  UPDATE public.order_line_items 
+  SET status = 'Fabric Fully Issued', 
+      current_stage = 'Fabric Fully Issued',
+      qty_ordered = v_expected_pieces
+  WHERE line_item_id = p_line_item_id;
+
+  UPDATE public.fabric_issue SET is_partial = FALSE WHERE line_item_id = p_line_item_id;
+
+  INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+  VALUES (v_line_item.order_id, 'Fabric Issue Closed', 'Partially Issued', 'Remaining fabric waived. Target adjusted to ' || v_expected_pieces || ' pcs based on ' || v_total_issued || 'm issued', 'Coordinator');
+
+  RETURN json_build_object(
+    'message', 'Fabric issue closed and target pieces adjusted to ' || v_expected_pieces || ' pcs'
+  );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 

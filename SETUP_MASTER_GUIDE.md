@@ -1,6 +1,6 @@
 # 📖 EthnicWear OS — Master Setup, Supabase Configuration & Operations Guide
 
-Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, disable email verification for instant Karigar logins, create Karigar & Coordinator accounts directly inside the app, and operate your manufacturing workflow.
+Welcome to **EthnicWear OS**! This master guide contains everything you need to configure your **existing Supabase project**, disable email verification for instant Karigar logins, handle multi-tranche fabric issue & pending fabric tracking, create Karigar & Coordinator accounts, and operate your manufacturing workflow.
 
 ---
 
@@ -282,7 +282,7 @@ CREATE POLICY "Allow all access to dispatch" ON public.dispatch FOR ALL USING (T
 
 ---
 
-### 🔹 Query 3: Add Stored Procedures & User Auth Trigger (Copy & Run)
+### 🔹 Query 3: Stored Procedures with Partial Fabric & Close Issue Logic (Copy & Run)
 - Click **"+ New Query"**. Copy & paste:
 
 ```sql
@@ -409,10 +409,12 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
+-- Fabric Issue with Multi-Tranche and Close Remaining Option
 CREATE OR REPLACE FUNCTION public.fn_issue_fabric(
   p_line_item_id BIGINT,
   p_stock_item_id BIGINT,
-  p_quantity_issued NUMERIC
+  p_quantity_issued NUMERIC,
+  p_close_remaining BOOLEAN DEFAULT FALSE
 )
 RETURNS JSON AS $$
 DECLARE
@@ -421,10 +423,10 @@ DECLARE
   v_stock_item RECORD;
   v_total_required NUMERIC;
   v_expected_pieces NUMERIC;
+  v_total_issued_cumulative NUMERIC;
   v_issue_cnt INTEGER;
   v_issue_id TEXT;
   v_prev_issued NUMERIC;
-  v_new_cumulative NUMERIC;
   v_is_partial BOOLEAN;
   v_new_status TEXT;
   v_lace_needed NUMERIC;
@@ -440,18 +442,25 @@ BEGIN
     RAISE EXCEPTION 'Insufficient stock balance! Available: % %', v_stock_item.current_balance, v_stock_item.unit;
   END IF;
 
-  v_expected_pieces := FLOOR(p_quantity_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_prev_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
+  v_total_issued_cumulative := v_prev_issued + p_quantity_issued;
+  v_expected_pieces := FLOOR(v_total_issued_cumulative / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+
   SELECT COUNT(*) + 1 INTO v_issue_cnt FROM public.fabric_issue;
   v_issue_id := 'ISSUE-' || LPAD(v_issue_cnt::TEXT, 4, '0');
 
   v_total_required := v_line_item.qty_ordered * v_design_item.fabric_qty_per_piece;
-  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_prev_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
-
-  v_new_cumulative := v_prev_issued + p_quantity_issued;
-  v_is_partial := v_new_cumulative < v_total_required;
+  
+  IF p_close_remaining = TRUE THEN
+    v_is_partial := FALSE;
+    v_new_status := 'Fabric Fully Issued';
+  ELSE
+    v_is_partial := v_total_issued_cumulative < v_total_required;
+    v_new_status := CASE WHEN v_is_partial THEN 'Fabric Partially Issued' ELSE 'Fabric Fully Issued' END;
+  END IF;
 
   INSERT INTO public.fabric_issue (issue_id, line_item_id, stock_item_id, quantity_issued, expected_pieces, is_partial)
-  VALUES (v_issue_id, p_line_item_id, p_stock_item_id, p_quantity_issued, v_expected_pieces, v_is_partial);
+  VALUES (v_issue_id, p_line_item_id, p_stock_item_id, p_quantity_issued, FLOOR(p_quantity_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0)), v_is_partial);
 
   UPDATE public.stock_items SET current_balance = current_balance - p_quantity_issued WHERE stock_item_id = p_stock_item_id;
 
@@ -469,14 +478,77 @@ BEGIN
     VALUES (v_issue_id, v_design_item.other_trims, 1, FALSE);
   END IF;
 
-  v_new_status := CASE WHEN v_is_partial THEN 'Fabric Partially Issued' ELSE 'Fabric Fully Issued' END;
-  UPDATE public.order_line_items SET status = v_new_status, current_stage = v_new_status, fabric_issued_date = COALESCE(fabric_issued_date, NOW()) WHERE line_item_id = p_line_item_id;
+  IF p_close_remaining = TRUE AND v_expected_pieces > 0 THEN
+    UPDATE public.order_line_items 
+    SET status = v_new_status, 
+        current_stage = v_new_status, 
+        qty_ordered = v_expected_pieces,
+        fabric_issued_date = COALESCE(fabric_issued_date, NOW()) 
+    WHERE line_item_id = p_line_item_id;
 
-  RETURN json_build_object('issue_id', v_issue_id, 'expected_pieces', v_expected_pieces, 'is_partial', v_is_partial, 'message', 'Fabric issued successfully and Kitting Checklist generated');
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (v_line_item.order_id, 'Fabric Issue Closed', 'Required ' || v_total_required || 'm', 'Issued ' || v_total_issued_cumulative || 'm (Waived Remaining). Target updated to ' || v_expected_pieces || ' pcs', 'Coordinator');
+  ELSE
+    UPDATE public.order_line_items 
+    SET status = v_new_status, 
+        current_stage = v_new_status, 
+        fabric_issued_date = COALESCE(fabric_issued_date, NOW()) 
+    WHERE line_item_id = p_line_item_id;
+  END IF;
+
+  RETURN json_build_object(
+    'issue_id', v_issue_id, 
+    'expected_pieces', v_expected_pieces, 
+    'is_partial', v_is_partial, 
+    'total_issued', v_total_issued_cumulative,
+    'message', 'Fabric issued successfully'
+  );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
+-- Function to Close Fabric Issue & Waive Remaining Fabric
+CREATE OR REPLACE FUNCTION public.fn_close_fabric_issue(
+  p_line_item_id BIGINT
+)
+RETURNS JSON AS $$
+DECLARE
+  v_line_item RECORD;
+  v_design_item RECORD;
+  v_total_issued NUMERIC;
+  v_expected_pieces NUMERIC;
+BEGIN
+  SELECT * INTO v_line_item FROM public.order_line_items WHERE line_item_id = p_line_item_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Line item not found'; END IF;
+
+  SELECT * INTO v_design_item FROM public.design_items WHERE design_item_id = v_line_item.design_item_id;
+
+  SELECT COALESCE(SUM(quantity_issued), 0) INTO v_total_issued FROM public.fabric_issue WHERE line_item_id = p_line_item_id;
+  IF v_total_issued <= 0 THEN
+    RAISE EXCEPTION 'Cannot close issue: No fabric has been issued yet!';
+  END IF;
+
+  v_expected_pieces := FLOOR(v_total_issued / NULLIF(v_design_item.fabric_qty_per_piece, 0));
+
+  UPDATE public.order_line_items 
+  SET status = 'Fabric Fully Issued', 
+      current_stage = 'Fabric Fully Issued',
+      qty_ordered = v_expected_pieces
+  WHERE line_item_id = p_line_item_id;
+
+  UPDATE public.fabric_issue SET is_partial = FALSE WHERE line_item_id = p_line_item_id;
+
+  INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+  VALUES (v_line_item.order_id, 'Fabric Issue Closed', 'Partially Issued', 'Remaining fabric waived. Target adjusted to ' || v_expected_pieces || ' pcs based on ' || v_total_issued || 'm issued', 'Coordinator');
+
+  RETURN json_build_object(
+    'message', 'Fabric issue closed and target pieces adjusted to ' || v_expected_pieces || ' pcs'
+  );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
+-- Karigar Leftover Reconciliation
 CREATE OR REPLACE FUNCTION public.fn_reconcile_leftover(
   p_line_item_id BIGINT,
   p_leftover_action TEXT,
@@ -532,23 +604,19 @@ ON CONFLICT (id) DO UPDATE SET role = 'Owner';
 
 ---
 
-## 🧪 STEP 5: Adding Karigars Inside the Software & Testing Login
+## 🧪 STEP 5: Testing Partial Fabric Issue & Waiving Remaining Fabric
 
-1. Start the client app (`npm run dev` in `client` folder) and open `http://localhost:5173`.
-2. Log in using your **Admin** Email & Password.
-3. Go to **"Team & Logins"** tab → Click **"+ Add Karigar"**:
-   - Karigar Name: `Rashid Khan`
-   - Phone: `+91 98765 43213`
-   - Login Email: `rashid@ethnicwear.com`
-   - Login Password: `karigar123`
-   - Click **"Save & Register Karigar"**.
-   *(Yeh automatically Supabase Auth ke `auth.users` me registered user bana dega!)*
-4. Supabase Dashboard → **Authentication** → **Users** me jaakar check karein — **Rashid Khan** user immediately dikhega!
-5. App me **Log Out** button dabayein.
-6. Login screen par enter karein:
-   - Email: `rashid@ethnicwear.com`
-   - Password: `karigar123`
-7. **Result**: Rashid Khan immediately login ho jayega aur use **sirf aur sirf apna 3-step mobile workspace** dikhega, dusre karigars ya admin tabs completely hidden rahenge!
+1. Go to **"Orders & Kitting"** tab.
+2. Suppose an order requires **375m** of fabric (e.g. 150 pcs Kurti @ 2.5m/pc), but stock only has **350m**:
+3. Click **"Issue Fabric / Kitting"** → Enter **350m**:
+   - Notice the choice box:
+     - **Option 1: "Close Fabric Issue (No more fabric will be issued)"** -> Select this if you want to waive the remaining 25m! The order target will automatically adjust to **140 pcs** (the exact yield of 350m), and status will become `Fabric Issued (350m)`.
+     - **Option 2: "Keep Remaining (25m) as PENDING"** -> Select this if you want to issue the 25m later in a 2nd tranche when new stock arrives.
+4. If Option 2 is chosen:
+   - Order table badge shows: `⚠️ Partial (350m / 25m Pending)`.
+   - Button 1: ✂️ **"Issue Remaining (25m Pending)"**
+   - Button 2: 🚫 **"Close Issue (Waive 25m)"**
+   - Owner Dashboard highlights this in **"Orders Waiting for 2nd Fabric Tranche"** alert so Admin has 100% visibility!
 
 ---
 *EthnicWear OS — Master Setup & Operating Manual*
