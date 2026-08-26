@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { CheckCircle, Truck, ArrowDownLeft, ShieldCheck, AlertCircle } from 'lucide-react';
+import { CheckCircle, Truck, ArrowDownLeft, ShieldCheck, AlertCircle, Shirt } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function QCAndDispatch() {
@@ -38,29 +38,31 @@ export default function QCAndDispatch() {
         const designItemsList = resDesignItems.data || [];
         const karigarsList = resKarigars.data || [];
 
-        const formatted = ordersList.map(o => {
-          const party = partiesList.find(p => p.party_id === o.party_id);
-          const design = designsList.find(d => d.design_id === o.design_id);
-          const items = linesList
-            .filter(l => l.order_id === o.order_id)
-            .map(l => {
-              const di = designItemsList.find(ditem => ditem.design_item_id === l.design_item_id) || {};
-              const k = karigarsList.find(kar => kar.karigar_id === l.karigar_id) || {};
-              return {
-                ...l,
-                item_name: di.item_name || 'Component',
-                fabric_type: di.fabric_type || 'Fabric',
-                karigar_name: k.name || 'Unassigned'
-              };
-            });
+        const formatted = ordersList
+          .filter(o => !o.status.startsWith('Cancelled - Terminated'))
+          .map(o => {
+            const party = partiesList.find(p => p.party_id === o.party_id);
+            const design = designsList.find(d => d.design_id === o.design_id);
+            const items = linesList
+              .filter(l => l.order_id === o.order_id)
+              .map(l => {
+                const di = designItemsList.find(ditem => ditem.design_item_id === l.design_item_id) || {};
+                const k = karigarsList.find(kar => kar.karigar_id === l.karigar_id) || {};
+                return {
+                  ...l,
+                  item_name: di.item_name || 'Component',
+                  fabric_type: di.fabric_type || 'Fabric',
+                  karigar_name: k.name || 'Unassigned'
+                };
+              });
 
-          return {
-            ...o,
-            party_name: party ? party.name : 'Stock Pool',
-            design_name: design ? design.name : 'Unknown Design',
-            items
-          };
-        });
+            return {
+              ...o,
+              party_name: o.job_type === 'Stock Production' ? 'General Stock Inventory Pool' : (party ? party.name : 'Stock Pool'),
+              design_name: design ? design.name : 'Unknown Design',
+              items
+            };
+          });
 
         setOrders(formatted);
       }
@@ -171,6 +173,17 @@ export default function QCAndDispatch() {
             current_stage: newStatus
           }).eq('line_item_id', item.line_item_id);
         }
+
+        // 4. If Stock Production or Diverted to Stock, auto-increment finished_goods_stock!
+        if ((dispatchModalOrder.job_type === 'Stock Production' || dispatchModalOrder.status?.includes('Diverted')) && dispatchModalOrder.design_id) {
+          const { data: currentFG } = await supabase.from('finished_goods_stock').select('*').eq('design_id', dispatchModalOrder.design_id).maybeSingle();
+          const newStock = (currentFG ? currentFG.quantity : 0) + qty;
+          await supabase.from('finished_goods_stock').upsert({
+            design_id: dispatchModalOrder.design_id,
+            quantity: newStock,
+            last_updated: new Date().toISOString()
+          });
+        }
       }
 
       setDispatchModalOrder(null);
@@ -209,7 +222,7 @@ export default function QCAndDispatch() {
               <thead>
                 <tr>
                   <th>Order ID</th>
-                  <th>Party / Destination</th>
+                  <th>Destination</th>
                   <th>Design</th>
                   <th>Total Qty</th>
                   <th>Component Stages</th>
@@ -220,7 +233,10 @@ export default function QCAndDispatch() {
                 {orders.map((order) => (
                   <tr key={order.order_id}>
                     <td style={{ fontWeight: '700' }}>{order.order_id}</td>
-                    <td>{order.party_name}</td>
+                    <td>
+                      <div>{order.party_name}</div>
+                      <span className="badge badge-issued" style={{ marginTop: '0.2rem' }}>{order.job_type}</span>
+                    </td>
                     <td>{order.design_name}</td>
                     <td><strong>{order.total_qty} pcs</strong></td>
                     <td>
@@ -251,9 +267,13 @@ export default function QCAndDispatch() {
                     <td>
                       <button
                         className="btn btn-success btn-sm"
-                        onClick={() => { setDispatchModalOrder(order); setDispatchQty(order.total_qty); }}
+                        onClick={() => {
+                          setDispatchModalOrder(order);
+                          setDispatchQty(order.total_qty);
+                          setDeliveryPartner(order.job_type === 'Stock Production' ? 'General Stock Pool' : 'Porter / Local Tempo');
+                        }}
                       >
-                        <Truck size={14} /> Record Dispatch
+                        <Truck size={14} /> {order.job_type === 'Stock Production' ? 'Dispatch to Stock' : 'Record Dispatch'}
                       </button>
                     </td>
                   </tr>
@@ -342,7 +362,7 @@ export default function QCAndDispatch() {
                   <input type="number" min="1" className="form-input" value={dispatchQty} onChange={(e) => setDispatchQty(e.target.value)} required />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Delivery Partner *</label>
+                  <label className="form-label">Destination / Partner *</label>
                   <input type="text" className="form-input" value={deliveryPartner} onChange={(e) => setDeliveryPartner(e.target.value)} required />
                 </div>
               </div>

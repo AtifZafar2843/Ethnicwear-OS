@@ -128,7 +128,95 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 3. FUNCTION: Fabric Issue, Expected Pieces, Kitting Checklist & Partial/Close Handling
+-- 3. FUNCTION: Edit Order (Quantity, Delivery, Party, Source)
+CREATE OR REPLACE FUNCTION public.fn_edit_order(
+  p_order_id TEXT,
+  p_party_id BIGINT,
+  p_source TEXT,
+  p_total_qty INTEGER,
+  p_expected_delivery DATE
+)
+RETURNS JSON AS $$
+DECLARE
+  v_order RECORD;
+  v_old_qty INTEGER;
+  v_old_delivery DATE;
+  v_old_party BIGINT;
+BEGIN
+  SELECT * INTO v_order FROM public.orders WHERE order_id = p_order_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Order not found'; END IF;
+
+  v_old_qty := v_order.total_qty;
+  v_old_delivery := v_order.expected_delivery;
+  v_old_party := v_order.party_id;
+
+  -- Update order
+  UPDATE public.orders
+  SET party_id = CASE WHEN job_type = 'Stock Production' THEN NULL ELSE p_party_id END,
+      source = CASE WHEN job_type = 'Stock Production' THEN NULL ELSE p_source END,
+      total_qty = p_total_qty,
+      expected_delivery = p_expected_delivery
+  WHERE order_id = p_order_id;
+
+  -- If total_qty changed, update line items
+  IF v_old_qty <> p_total_qty THEN
+    UPDATE public.order_line_items
+    SET qty_ordered = p_total_qty
+    WHERE order_id = p_order_id;
+
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (p_order_id, 'Quantity Modified', v_old_qty || ' pcs', p_total_qty || ' pcs', 'Admin');
+  END IF;
+
+  IF v_old_delivery <> p_expected_delivery THEN
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (p_order_id, 'Delivery Date Modified', v_old_delivery::TEXT, p_expected_delivery::TEXT, 'Admin');
+  END IF;
+
+  RETURN json_build_object('message', 'Order updated successfully');
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
+-- 4. FUNCTION: Cancel Order (Terminate vs Divert to Finished Goods Stock)
+CREATE OR REPLACE FUNCTION public.fn_cancel_order(
+  p_order_id TEXT,
+  p_cancel_mode TEXT -- 'terminate' OR 'divert_to_stock'
+)
+RETURNS JSON AS $$
+DECLARE
+  v_order RECORD;
+BEGIN
+  SELECT * INTO v_order FROM public.orders WHERE order_id = p_order_id;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Order not found'; END IF;
+
+  IF p_cancel_mode = 'terminate' THEN
+    -- Stop manufacturing immediately
+    UPDATE public.orders SET status = 'Cancelled - Terminated' WHERE order_id = p_order_id;
+    UPDATE public.order_line_items SET status = 'Cancelled', current_stage = 'Cancelled' WHERE order_id = p_order_id;
+
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (p_order_id, 'Order Cancelled', v_order.status, 'Terminated - Manufacturing halted', 'Admin');
+
+    RETURN json_build_object('message', 'Order cancelled and manufacturing terminated.');
+  ELSE
+    -- Divert to General Stock Production
+    UPDATE public.orders 
+    SET job_type = 'Stock Production', 
+        party_id = NULL, 
+        status = 'Diverted to Stock Pool' 
+    WHERE order_id = p_order_id;
+
+    INSERT INTO public.order_edit_history (order_id, field_changed, old_value, new_value, changed_by)
+    VALUES (p_order_id, 'Order Cancelled by Party', 'Customer Order (' || COALESCE(v_order.party_id::TEXT, 'Party') || ')', 'Diverted to General Stock Production Pool', 'Admin');
+
+    RETURN json_build_object('message', 'Order diverted to General Finished Goods Stock pool. Manufactured pieces will be added to stock.');
+  END IF;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+
+-- 5. FUNCTION: Fabric Issue, Expected Pieces, Kitting Checklist & Partial/Close Handling
 CREATE OR REPLACE FUNCTION public.fn_issue_fabric(
   p_line_item_id BIGINT,
   p_stock_item_id BIGINT,
@@ -197,7 +285,6 @@ BEGIN
     VALUES (v_issue_id, v_design_item.other_trims, 1, FALSE);
   END IF;
 
-  -- Update line item status and if closed, update target pieces
   IF p_close_remaining = TRUE AND v_expected_pieces > 0 THEN
     UPDATE public.order_line_items 
     SET status = v_new_status, 
@@ -227,7 +314,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 4. FUNCTION: Close Fabric Issue (Waive Remaining without issuing more)
+-- 6. FUNCTION: Close Fabric Issue (Waive Remaining without issuing more)
 CREATE OR REPLACE FUNCTION public.fn_close_fabric_issue(
   p_line_item_id BIGINT
 )
@@ -268,7 +355,7 @@ END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 
--- 5. FUNCTION: Karigar Leftover Fabric Reconciliation
+-- 7. FUNCTION: Karigar Leftover Fabric Reconciliation
 CREATE OR REPLACE FUNCTION public.fn_reconcile_leftover(
   p_line_item_id BIGINT,
   p_leftover_action TEXT,
