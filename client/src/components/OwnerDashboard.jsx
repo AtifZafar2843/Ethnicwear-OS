@@ -58,15 +58,16 @@ export default function OwnerDashboard() {
         }));
 
         // Counts
-        const pending = orders.filter(o => !['Closed', 'Dispatched'].includes(o.status)).length;
+        const pending = orders.filter(o => !['Closed', 'Dispatched', 'Cancelled - Terminated'].includes(o.status)).length;
         const inProgress = lineItems.filter(l => ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'QC Failed', 'Fabric Partially Issued', 'Fabric Received'].includes(l.status)).length;
         const delivered = orders.filter(o => ['Closed', 'Dispatched'].includes(o.status)).length;
 
         // Pending fabric tracking
         const pendingFabricList = [];
         lineItems.forEach(l => {
-          if (!['Closed', 'Dispatched'].includes(l.status)) {
+          if (!['Closed', 'Dispatched', 'Cancelled'].includes(l.status)) {
             const di = designItems.find(d => d.design_item_id === l.design_item_id) || {};
+            const parentDesign = designs.find(d => d.design_id === di.design_id) || {};
             const k = karigars.find(kar => kar.karigar_id === l.karigar_id) || {};
             const order = orders.find(o => o.order_id === l.order_id) || {};
             const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
@@ -80,6 +81,7 @@ export default function OwnerDashboard() {
               pendingFabricList.push({
                 line_item_id: l.line_item_id,
                 order_id: l.order_id,
+                design_name: parentDesign.name || 'Design',
                 item_name: di.item_name || 'Component',
                 karigar_name: k.name || 'Karigar',
                 fabric_type: di.fabric_type || 'Fabric',
@@ -95,7 +97,7 @@ export default function OwnerDashboard() {
         // Karigar Load
         const karigarLoad = karigars.map(k => {
           const items = lineItems.filter(l => l.karigar_id === k.karigar_id);
-          const active = items.filter(l => !['Closed', 'Dispatched'].includes(l.status));
+          const active = items.filter(l => !['Closed', 'Dispatched', 'Cancelled'].includes(l.status));
           return {
             karigar_id: k.karigar_id,
             name: k.name,
@@ -106,11 +108,11 @@ export default function OwnerDashboard() {
 
         // Line Items with Timers
         const activeLineItems = lineItems
-          .filter(l => !['Closed', 'Dispatched'].includes(l.status))
+          .filter(l => !['Closed', 'Dispatched', 'Cancelled'].includes(l.status))
           .map(l => {
             const order = orders.find(o => o.order_id === l.order_id) || {};
-            const design = designs.find(d => d.design_id === order.design_id) || {};
             const di = designItems.find(ditem => ditem.design_item_id === l.design_item_id) || {};
+            const parentDesign = designs.find(d => d.design_id === di.design_id) || designs.find(d => d.design_id === order.design_id) || {};
             const karigar = karigars.find(k => k.karigar_id === l.karigar_id) || {};
             const party = parties.find(p => p.party_id === order.party_id);
             const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
@@ -133,7 +135,7 @@ export default function OwnerDashboard() {
               expected_delivery: order.expected_delivery,
               job_type: order.job_type,
               party_name: party ? party.name : 'Stock Pool',
-              design_name: design.name || 'Unknown Design',
+              design_name: parentDesign.name || 'Design',
               item_name: di.item_name || 'Component',
               karigar_name: karigar.name || 'Unassigned',
               order_age_days: orderAgeDays,
@@ -170,12 +172,12 @@ export default function OwnerDashboard() {
           alerts.push({
             type: 'partial_fabric_pending',
             title: `Partial Fabric Issued (${pendingFabricList.length} component(s) pending remaining fabric)`,
-            description: `${pendingFabricList.map(p => `${p.order_id} (${p.item_name}): ${p.pending_meters}m pending`).join(', ')}`
+            description: `${pendingFabricList.map(p => `${p.order_id} (${p.design_name} - ${p.item_name}): ${p.pending_meters}m pending`).join(', ')}`
           });
         }
 
         for (const o of orders) {
-          if (!['Closed', 'Dispatched'].includes(o.status) && o.expected_delivery < todayStr) {
+          if (!['Closed', 'Dispatched', 'Cancelled - Terminated'].includes(o.status) && o.expected_delivery < todayStr) {
             alerts.push({
               type: 'delivery_overdue',
               title: 'Order Delivery Delayed',
@@ -186,14 +188,14 @@ export default function OwnerDashboard() {
 
         // Stock Production Snapshot
         const stockSnapshot = orders
-          .filter(o => o.job_type === 'Stock Production')
+          .filter(o => o.job_type === 'Stock Production' || o.status.includes('Diverted'))
           .map(o => {
             const design = designs.find(d => d.design_id === o.design_id);
             const items = lineItems.filter(l => l.order_id === o.order_id);
             const finishedPcs = items.reduce((sum, item) => sum + (item.qty_received_cumulative || 0), 0);
             return {
               ...o,
-              design_name: design ? design.name : 'Stock Design',
+              design_name: design ? design.name : (o.design_name || 'Stock Design'),
               finished_pcs: finishedPcs
             };
           });
@@ -325,7 +327,7 @@ export default function OwnerDashboard() {
             {stats.pending_fabric_items.map((item, idx) => (
               <div key={idx} style={{ background: 'white', padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid #fde68a' }}>
                 <div style={{ fontWeight: '800', fontSize: '0.9rem', color: 'var(--text-main)' }}>
-                  {item.order_id} — {item.item_name}
+                  {item.order_id} — {item.design_name} ({item.item_name})
                 </div>
                 <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
                   Karigar: <strong style={{ color: 'var(--primary)' }}>{item.karigar_name}</strong> | Fabric: {item.fabric_type}
@@ -399,7 +401,7 @@ export default function OwnerDashboard() {
                   return (
                     <tr key={item.line_item_id}>
                       <td style={{ fontWeight: '700' }}>
-                        {item.order_id} ({item.item_name})
+                        {item.order_id} — <span style={{ color: 'var(--primary)' }}>{item.design_name}</span> ({item.item_name})
                       </td>
                       <td>{item.party_name}</td>
                       <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
