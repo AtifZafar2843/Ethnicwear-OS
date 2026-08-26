@@ -306,11 +306,11 @@ CREATE POLICY "Allow all access to dispatch" ON public.dispatch FOR ALL USING (T
 
 ---
 
-### 🔹 Query 3: Stored Procedures (Edit, Cancel, Fabric Issue, Leftovers)
+### 🔹 Query 3: Stored Procedures (Duplicate-Safe Karigar & User Trigger)
 - Click **"+ New Query"**. Copy & paste:
 
 ```sql
--- Trigger to auto-create profile and karigar row whenever a user is created
+-- Trigger to auto-create profile and karigar row whenever a user is created (Idempotent & No-Duplicates)
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -322,6 +322,7 @@ BEGIN
   v_name := COALESCE(NEW.raw_user_meta_data->>'name', SPLIT_PART(NEW.email, '@', 1));
   v_phone := NEW.raw_user_meta_data->>'phone';
 
+  -- Upsert Profile
   INSERT INTO public.profiles (id, name, role, phone)
   VALUES (NEW.id, v_name, v_role, v_phone)
   ON CONFLICT (id) DO UPDATE SET
@@ -329,10 +330,17 @@ BEGIN
     role = EXCLUDED.role,
     phone = EXCLUDED.phone;
 
+  -- Upsert Karigar without duplicating
   IF v_role = 'Karigar' THEN
-    INSERT INTO public.karigars (name, contact_number, user_id)
-    VALUES (v_name, v_phone, NEW.id)
-    ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM public.karigars WHERE user_id = NEW.id OR LOWER(name) = LOWER(v_name)) THEN
+      INSERT INTO public.karigars (name, contact_number, user_id)
+      VALUES (v_name, v_phone, NEW.id);
+    ELSE
+      UPDATE public.karigars 
+      SET user_id = NEW.id, 
+          contact_number = COALESCE(v_phone, contact_number) 
+      WHERE user_id = NEW.id OR LOWER(name) = LOWER(v_name);
+    END IF;
   END IF;
 
   RETURN NEW;
@@ -353,15 +361,21 @@ RETURNS JSON AS $$
 DECLARE
   v_karigar_id BIGINT;
 BEGIN
-  INSERT INTO public.karigars (name, contact_number)
-  VALUES (p_name, p_contact_number)
-  RETURNING karigar_id INTO v_karigar_id;
+  SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE LOWER(name) = LOWER(p_name);
+  
+  IF v_karigar_id IS NULL THEN
+    INSERT INTO public.karigars (name, contact_number)
+    VALUES (p_name, p_contact_number)
+    RETURNING karigar_id INTO v_karigar_id;
+  ELSE
+    UPDATE public.karigars SET contact_number = p_contact_number WHERE karigar_id = v_karigar_id;
+  END IF;
 
   RETURN json_build_object(
     'karigar_id', v_karigar_id,
     'name', p_name,
     'contact_number', p_contact_number,
-    'message', 'Karigar added successfully'
+    'message', 'Karigar saved successfully'
   );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
@@ -686,15 +700,18 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 
 ---
 
-## 🧹 STEP 3: Scratch Reset / Wipe All Test Data Query
+## 🧹 STEP 3: Scratch Reset & Removing Duplicate Karigars Query
 
-When testing is complete and you want to clean all test orders, stock entries, and issues to start 100% fresh for live business:
-1. Go to Supabase **SQL Editor** → Click **"+ New Query"**.
-2. Copy & paste this query and click **Run**:
+If you already have duplicate karigars or want to wipe test data, use these queries:
 
+### A. Remove Duplicate Karigars (If any exist):
 ```sql
--- SAFE SCRATCH RESET: Delete all testing data from tables
--- (Keeps table structures, triggers, and Admin User intact!)
+DELETE FROM public.karigars a USING public.karigars b
+WHERE a.karigar_id > b.karigar_id AND LOWER(a.name) = LOWER(b.name);
+```
+
+### B. Safe Scratch Reset (Wipe All Test Data):
+```sql
 TRUNCATE TABLE 
   public.dispatch,
   public.received_from_karigar,
@@ -716,7 +733,6 @@ TRUNCATE TABLE
   public.karigars
 CASCADE;
 
--- Clean test profiles (Leaves the Admin Owner account untouched)
 DELETE FROM public.profiles WHERE role <> 'Owner';
 
 SELECT '✅ Database successfully wiped clean! Ready for fresh production data.' AS status;

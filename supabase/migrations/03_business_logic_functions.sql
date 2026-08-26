@@ -3,7 +3,7 @@
 -- PostgreSQL Stored Procedures (RPCs) for Business Logic
 -- ==========================================
 
--- Trigger to auto-create profile and karigar row whenever a user is created
+-- Trigger to auto-create profile and karigar row whenever a user is created (Idempotent & No-Duplicates)
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -15,6 +15,7 @@ BEGIN
   v_name := COALESCE(NEW.raw_user_meta_data->>'name', SPLIT_PART(NEW.email, '@', 1));
   v_phone := NEW.raw_user_meta_data->>'phone';
 
+  -- Upsert Profile
   INSERT INTO public.profiles (id, name, role, phone)
   VALUES (NEW.id, v_name, v_role, v_phone)
   ON CONFLICT (id) DO UPDATE SET
@@ -22,10 +23,17 @@ BEGIN
     role = EXCLUDED.role,
     phone = EXCLUDED.phone;
 
+  -- Upsert Karigar without duplicating
   IF v_role = 'Karigar' THEN
-    INSERT INTO public.karigars (name, contact_number, user_id)
-    VALUES (v_name, v_phone, NEW.id)
-    ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM public.karigars WHERE user_id = NEW.id OR LOWER(name) = LOWER(v_name)) THEN
+      INSERT INTO public.karigars (name, contact_number, user_id)
+      VALUES (v_name, v_phone, NEW.id);
+    ELSE
+      UPDATE public.karigars 
+      SET user_id = NEW.id, 
+          contact_number = COALESCE(v_phone, contact_number) 
+      WHERE user_id = NEW.id OR LOWER(name) = LOWER(v_name);
+    END IF;
   END IF;
 
   RETURN NEW;
@@ -47,15 +55,21 @@ RETURNS JSON AS $$
 DECLARE
   v_karigar_id BIGINT;
 BEGIN
-  INSERT INTO public.karigars (name, contact_number)
-  VALUES (p_name, p_contact_number)
-  RETURNING karigar_id INTO v_karigar_id;
+  SELECT karigar_id INTO v_karigar_id FROM public.karigars WHERE LOWER(name) = LOWER(p_name);
+  
+  IF v_karigar_id IS NULL THEN
+    INSERT INTO public.karigars (name, contact_number)
+    VALUES (p_name, p_contact_number)
+    RETURNING karigar_id INTO v_karigar_id;
+  ELSE
+    UPDATE public.karigars SET contact_number = p_contact_number WHERE karigar_id = v_karigar_id;
+  END IF;
 
   RETURN json_build_object(
     'karigar_id', v_karigar_id,
     'name', p_name,
     'contact_number', p_contact_number,
-    'message', 'Karigar added successfully'
+    'message', 'Karigar saved successfully'
   );
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
@@ -141,16 +155,13 @@ DECLARE
   v_order RECORD;
   v_old_qty INTEGER;
   v_old_delivery DATE;
-  v_old_party BIGINT;
 BEGIN
   SELECT * INTO v_order FROM public.orders WHERE order_id = p_order_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'Order not found'; END IF;
 
   v_old_qty := v_order.total_qty;
   v_old_delivery := v_order.expected_delivery;
-  v_old_party := v_order.party_id;
 
-  -- Update order
   UPDATE public.orders
   SET party_id = CASE WHEN job_type = 'Stock Production' THEN NULL ELSE p_party_id END,
       source = CASE WHEN job_type = 'Stock Production' THEN NULL ELSE p_source END,
@@ -158,7 +169,6 @@ BEGIN
       expected_delivery = p_expected_delivery
   WHERE order_id = p_order_id;
 
-  -- If total_qty changed, update line items
   IF v_old_qty <> p_total_qty THEN
     UPDATE public.order_line_items
     SET qty_ordered = p_total_qty
@@ -181,7 +191,7 @@ $$ LANGUAGE plpgsql SECURITY DEFINER;
 -- 4. FUNCTION: Cancel Order (Terminate vs Divert to Finished Goods Stock)
 CREATE OR REPLACE FUNCTION public.fn_cancel_order(
   p_order_id TEXT,
-  p_cancel_mode TEXT -- 'terminate' OR 'divert_to_stock'
+  p_cancel_mode TEXT
 )
 RETURNS JSON AS $$
 DECLARE
@@ -191,7 +201,6 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'Order not found'; END IF;
 
   IF p_cancel_mode = 'terminate' THEN
-    -- Stop manufacturing immediately
     UPDATE public.orders SET status = 'Cancelled - Terminated' WHERE order_id = p_order_id;
     UPDATE public.order_line_items SET status = 'Cancelled', current_stage = 'Cancelled' WHERE order_id = p_order_id;
 
@@ -200,7 +209,6 @@ BEGIN
 
     RETURN json_build_object('message', 'Order cancelled and manufacturing terminated.');
   ELSE
-    -- Divert to General Stock Production
     UPDATE public.orders 
     SET job_type = 'Stock Production', 
         party_id = NULL, 

@@ -100,7 +100,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
 
         const newUserId = authData.user?.id;
 
-        // 2. Insert / Upsert into public.profiles
+        // 2. Ensure Profile exists in public.profiles
         if (newUserId) {
           await supabase.from('profiles').upsert({
             id: newUserId,
@@ -110,17 +110,31 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
           });
         }
 
-        // 3. If Karigar, insert into public.karigars
-        if (userRoleToAdd === 'Karigar') {
-          await supabase.from('karigars').insert([{
-            name: name.trim(),
-            contact_number: contactNumber.trim(),
-            user_id: newUserId || null
-          }]);
+        // 3. If Karigar, safely check if DB trigger already inserted it to avoid double entry!
+        if (userRoleToAdd === 'Karigar' && newUserId) {
+          const { data: existingKarigar } = await supabase
+            .from('karigars')
+            .select('karigar_id')
+            .or(`user_id.eq.${newUserId},name.ilike.${name.trim()}`)
+            .maybeSingle();
+
+          if (!existingKarigar) {
+            await supabase.from('karigars').insert([{
+              name: name.trim(),
+              contact_number: contactNumber.trim(),
+              user_id: newUserId
+            }]);
+          } else {
+            // Update contact number and user_id if already present
+            await supabase.from('karigars').update({
+              contact_number: contactNumber.trim(),
+              user_id: newUserId
+            }).eq('karigar_id', existingKarigar.karigar_id);
+          }
         }
       }
 
-      setSuccessMsg(`✅ ${userRoleToAdd} "${name}" successfully registered in Supabase Auth!\n📧 Email: ${loginEmail}\n🔑 Password: ${loginPassword}`);
+      setSuccessMsg(`✅ ${userRoleToAdd} "${name}" successfully registered!\n📧 Email: ${loginEmail}\n🔑 Password: ${loginPassword}`);
       setName('');
       setContactNumber('');
       setEmail('');
