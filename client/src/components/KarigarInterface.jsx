@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { CheckCircle2, Scissors, PackageCheck, AlertCircle, Camera, Sparkles, UploadCloud } from 'lucide-react';
+import { CheckCircle2, Scissors, PackageCheck, AlertCircle, Camera, Sparkles, UploadCloud, ChevronRight, ChevronDown, Clock, Layers } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function KarigarInterface({ karigarId, karigarName }) {
   const [lineItems, setLineItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [selectedJobId, setSelectedJobId] = useState(null); // Active expanded job card
 
   // Leftover Modal State
   const [selectedLineItem, setSelectedLineItem] = useState(null);
@@ -25,7 +26,7 @@ export default function KarigarInterface({ karigarId, karigarName }) {
       if (isSupabaseConfigured && karigarId) {
         // Fetch only the line items assigned to this karigar
         const [resLines, resDesigns, resDesignItems, resIssues] = await Promise.all([
-          supabase.from('order_line_items').select('*').eq('karigar_id', karigarId),
+          supabase.from('order_line_items').select('*').eq('karigar_id', karigarId).order('line_item_id', { ascending: false }),
           supabase.from('designs').select('*'),
           supabase.from('design_items').select('*'),
           supabase.from('fabric_issue').select('*')
@@ -36,24 +37,35 @@ export default function KarigarInterface({ karigarId, karigarName }) {
         const designItems = resDesignItems.data || [];
         const issues = resIssues.data || [];
 
-        const formatted = lines.map(l => {
-          const di = designItems.find(d => d.design_item_id === l.design_item_id) || {};
-          const d = designs.find(des => des.design_id === di.design_id) || {};
-          const latestIssue = issues.filter(i => i.line_item_id === l.line_item_id).pop();
+        const formatted = lines
+          .filter(l => !['Cancelled', 'Closed'].includes(l.status))
+          .map(l => {
+            const di = designItems.find(d => d.design_item_id === l.design_item_id) || {};
+            const d = designs.find(des => des.design_id === di.design_id) || {};
+            
+            // Cumulative sum of all fabric issue tranches
+            const itemIssues = issues.filter(i => i.line_item_id === l.line_item_id);
+            const totalIssuedMeters = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
+            const perPiece = di.fabric_qty_per_piece || 1;
+            const cumulativeExpectedPieces = totalIssuedMeters > 0 ? Math.floor(totalIssuedMeters / perPiece) : l.qty_ordered;
 
-          return {
-            ...l,
-            item_name: di.item_name || 'Component',
-            fabric_type: di.fabric_type || 'Fabric',
-            design_name: d.name || 'Design',
-            design_photo: d.photo_url,
-            expected_pieces: latestIssue?.expected_pieces || l.qty_ordered,
-            quantity_issued: latestIssue?.quantity_issued || 0,
-            issue_date: latestIssue?.issue_date
-          };
-        });
+            return {
+              ...l,
+              item_name: di.item_name || 'Component',
+              fabric_type: di.fabric_type || 'Fabric',
+              design_name: d.name || 'Design',
+              design_photo: d.photo_url,
+              expected_pieces: cumulativeExpectedPieces,
+              quantity_issued: totalIssuedMeters,
+              tranches_count: itemIssues.length,
+              issue_date: itemIssues[itemIssues.length - 1]?.issue_date || l.fabric_issued_date
+            };
+          });
 
         setLineItems(formatted);
+        if (formatted.length > 0 && !selectedJobId) {
+          setSelectedJobId(formatted[0].line_item_id);
+        }
       }
     } catch (err) {
       console.error('Error fetching karigar line items:', err);
@@ -102,7 +114,6 @@ export default function KarigarInterface({ karigarId, karigarName }) {
 
     try {
       if (isSupabaseConfigured) {
-        // Use RPC function fn_reconcile_leftover
         const { error: rpcErr } = await supabase.rpc('fn_reconcile_leftover', {
           p_line_item_id: selectedLineItem.line_item_id,
           p_leftover_action: leftoverAction,
@@ -206,24 +217,27 @@ export default function KarigarInterface({ karigarId, karigarName }) {
   };
 
   return (
-    <div className="karigar-mobile-container">
+    <div className="karigar-mobile-container" style={{ maxWidth: '640px', margin: '0 auto' }}>
       {/* Mobile Top Header */}
-      <div className="karigar-card" style={{ background: 'linear-gradient(135deg, #312e81 0%, #4338ca 100%)', color: 'white' }}>
+      <div className="karigar-card" style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)', color: 'white', padding: '1.25rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <span style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.05em', opacity: 0.85 }}>
               Artisan Mobile Workspace
             </span>
             <h2 style={{ fontSize: '1.35rem', fontWeight: '800' }}>{karigarName}</h2>
+            <span style={{ fontSize: '0.8rem', color: '#a7f3d0' }}>
+              {lineItems.length} Active Production Job{lineItems.length !== 1 ? 's' : ''}
+            </span>
           </div>
-          <div style={{ background: 'rgba(255,255,255,0.2)', padding: '0.5rem', borderRadius: '0.5rem' }}>
+          <div style={{ background: 'rgba(255,255,255,0.2)', padding: '0.6rem', borderRadius: '0.625rem' }}>
             <Scissors color="white" size={24} />
           </div>
         </div>
       </div>
 
-      {/* Active Job Cards */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      {/* Active Job Cards Grid / List */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem', marginTop: '1rem' }}>
         {lineItems.length === 0 ? (
           <div className="karigar-card" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
             <Scissors size={40} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
@@ -234,98 +248,141 @@ export default function KarigarInterface({ karigarId, karigarName }) {
           </div>
         ) : (
           lineItems.map((item) => {
+            const isExpanded = selectedJobId === item.line_item_id;
             const isStep1Done = ['Fabric Received', 'Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
             const isStep2Done = ['Fabrication', 'Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
             const isStep3Done = ['Packing Done', 'QC Ready', 'Packed', 'Dispatched'].includes(item.status);
 
             return (
-              <div key={item.line_item_id} className="karigar-card">
-                {/* Design Header */}
-                <div style={{ display: 'flex', gap: '0.75rem', marginBottom: '1rem' }}>
-                  {item.design_photo && (
+              <div
+                key={item.line_item_id}
+                className="karigar-card"
+                style={{
+                  border: isExpanded ? '2px solid var(--primary)' : '1px solid var(--border)',
+                  boxShadow: isExpanded ? '0 10px 25px -5px rgba(79, 70, 229, 0.15)' : 'none',
+                  transition: 'all 0.2s ease',
+                  padding: '1rem'
+                }}
+              >
+                {/* Clickable Card Header */}
+                <div
+                  style={{ display: 'flex', gap: '0.75rem', cursor: 'pointer', alignItems: 'center' }}
+                  onClick={() => setSelectedJobId(isExpanded ? null : item.line_item_id)}
+                >
+                  {item.design_photo ? (
                     <img
                       src={item.design_photo}
                       alt={item.design_name}
-                      style={{ width: '60px', height: '75px', objectFit: 'cover', borderRadius: '0.375rem', border: '1px solid var(--border)' }}
+                      style={{ width: '56px', height: '68px', objectFit: 'cover', borderRadius: '0.375rem', border: '1px solid var(--border)', flexShrink: 0 }}
                     />
-                  )}
-                  <div style={{ flex: 1 }}>
-                    <span className="badge badge-issued">{item.order_id}</span>
-                    <h3 style={{ fontSize: '1.1rem', fontWeight: '800', marginTop: '0.2rem' }}>
-                      {item.item_name} ({item.qty_ordered} pcs)
-                    </h3>
-                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      Fabric: {item.fabric_type}
+                  ) : (
+                    <div style={{ width: '56px', height: '68px', background: '#e0e7ff', borderRadius: '0.375rem', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                      <Scissors color="var(--primary)" size={20} />
                     </div>
+                  )}
+
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                      <span className="badge badge-issued" style={{ fontSize: '0.7rem' }}>{item.order_id}</span>
+                      <span className="badge badge-fabrication" style={{ fontSize: '0.7rem' }}>{item.design_name}</span>
+                    </div>
+
+                    <h3 style={{ fontSize: '1.05rem', fontWeight: '800', marginTop: '0.2rem', color: 'var(--text-main)' }}>
+                      {item.item_name} ({item.expected_pieces} pcs)
+                    </h3>
+                    
+                    <div style={{ fontSize: '0.775rem', color: 'var(--text-muted)' }}>
+                      Fabric: <strong>{item.fabric_type}</strong> ({item.quantity_issued}m issued{item.tranches_count > 1 ? ` in ${item.tranches_count} tranches` : ''})
+                    </div>
+                  </div>
+
+                  <div style={{ padding: '0.25rem', color: 'var(--text-muted)' }}>
+                    {isExpanded ? <ChevronDown size={20} color="var(--primary)" /> : <ChevronRight size={20} />}
                   </div>
                 </div>
 
-                {/* 3-Step Progress Nodes */}
-                <div className="karigar-step-indicator">
-                  <div className={`karigar-step-node ${isStep1Done ? 'completed' : 'active'}`}>1</div>
-                  <div className={`karigar-step-node ${isStep2Done ? 'completed' : isStep1Done ? 'active' : ''}`}>2</div>
-                  <div className={`karigar-step-node ${isStep3Done ? 'completed' : isStep2Done ? 'active' : ''}`}>3</div>
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.725rem', color: 'var(--text-muted)', marginBottom: '1.25rem', textAlign: 'center' }}>
-                  <span style={{ width: '30%', fontWeight: isStep1Done ? '700' : 'normal' }}>Fabric Received</span>
-                  <span style={{ width: '30%', fontWeight: isStep2Done ? '700' : 'normal' }}>Fabrication</span>
-                  <span style={{ width: '30%', fontWeight: isStep3Done ? '700' : 'normal' }}>Packing Done</span>
-                </div>
-
-                {/* Step Action Buttons */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
-                  {!isStep1Done && (
-                    <button
-                      className="btn btn-primary btn-lg"
-                      onClick={() => handleUpdateStatus(item.line_item_id, 'Fabric Received')}
-                    >
-                      <CheckCircle2 size={18} /> Step 1: Mark Fabric Received
-                    </button>
-                  )}
-
-                  {isStep1Done && !isStep2Done && (
-                    <>
-                      <button
-                        className="btn btn-primary btn-lg"
-                        onClick={() => handleUpdateStatus(item.line_item_id, 'Fabrication')}
-                      >
-                        <Scissors size={18} /> Step 2: Start Fabrication
-                      </button>
-
-                      <button
-                        className="btn btn-warning btn-sm"
-                        onClick={() => setDyeingLineItem(item)}
-                      >
-                        <Camera size={14} /> Send Dyeing Sample Photo to Owner
-                      </button>
-                    </>
-                  )}
-
-                  {isStep2Done && !isStep3Done && (
-                    <>
-                      <button
-                        className="btn btn-success btn-lg"
-                        onClick={() => handleUpdateStatus(item.line_item_id, 'Packing Done')}
-                      >
-                        <PackageCheck size={18} /> Step 3: Mark Packing Done & Return Leftover
-                      </button>
-
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => setDyeingLineItem(item)}
-                      >
-                        <Camera size={14} /> Send Photo to Owner
-                      </button>
-                    </>
-                  )}
-
-                  {isStep3Done && (
-                    <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem', borderRadius: '0.5rem', textAlign: 'center', fontWeight: '700', fontSize: '0.9rem' }}>
-                      ✅ Packing Completed & Ready for QC / Store Handover
+                {/* Expanded Action Workspace */}
+                {isExpanded && (
+                  <div style={{ marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid var(--border)', animation: 'fadeIn 0.2s ease-in' }}>
+                    {/* 3-Step Progress Indicator */}
+                    <div className="karigar-step-indicator">
+                      <div className={`karigar-step-node ${isStep1Done ? 'completed' : 'active'}`}>1</div>
+                      <div className={`karigar-step-node ${isStep2Done ? 'completed' : isStep1Done ? 'active' : ''}`}>2</div>
+                      <div className={`karigar-step-node ${isStep3Done ? 'completed' : isStep2Done ? 'active' : ''}`}>3</div>
                     </div>
-                  )}
-                </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.725rem', color: 'var(--text-muted)', marginBottom: '1.25rem', textAlign: 'center' }}>
+                      <span style={{ width: '30%', fontWeight: isStep1Done ? '700' : 'normal', color: isStep1Done ? 'var(--primary)' : 'inherit' }}>
+                        1. Fabric Received
+                      </span>
+                      <span style={{ width: '30%', fontWeight: isStep2Done ? '700' : 'normal', color: isStep2Done ? 'var(--primary)' : 'inherit' }}>
+                        2. Fabrication
+                      </span>
+                      <span style={{ width: '30%', fontWeight: isStep3Done ? '700' : 'normal', color: isStep3Done ? 'var(--success)' : 'inherit' }}>
+                        3. Packing Done
+                      </span>
+                    </div>
+
+                    {/* Step Action Buttons */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                      {!isStep1Done && (
+                        <button
+                          className="btn btn-primary btn-lg"
+                          style={{ width: '100%', justifyContent: 'center' }}
+                          onClick={() => handleUpdateStatus(item.line_item_id, 'Fabric Received')}
+                        >
+                          <CheckCircle2 size={18} /> Step 1: Mark Fabric Received ({item.quantity_issued}m)
+                        </button>
+                      )}
+
+                      {isStep1Done && !isStep2Done && (
+                        <>
+                          <button
+                            className="btn btn-primary btn-lg"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => handleUpdateStatus(item.line_item_id, 'Fabrication')}
+                          >
+                            <Scissors size={18} /> Step 2: Start Fabrication ({item.expected_pieces} pcs)
+                          </button>
+
+                          <button
+                            className="btn btn-warning btn-sm"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => setDyeingLineItem(item)}
+                          >
+                            <Camera size={14} /> Send Dyeing Sample Photo to Owner
+                          </button>
+                        </>
+                      )}
+
+                      {isStep2Done && !isStep3Done && (
+                        <>
+                          <button
+                            className="btn btn-success btn-lg"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => handleUpdateStatus(item.line_item_id, 'Packing Done')}
+                          >
+                            <PackageCheck size={18} /> Step 3: Mark Packing Done & Reconcile Leftover
+                          </button>
+
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            style={{ width: '100%', justifyContent: 'center' }}
+                            onClick={() => setDyeingLineItem(item)}
+                          >
+                            <Camera size={14} /> Send Photo to Owner
+                          </button>
+                        </>
+                      )}
+
+                      {isStep3Done && (
+                        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem', borderRadius: '0.5rem', textAlign: 'center', fontWeight: '700', fontSize: '0.875rem' }}>
+                          ✅ Packing Completed & Ready for Store / QC Handover
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })

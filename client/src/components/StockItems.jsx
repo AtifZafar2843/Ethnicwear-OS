@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Package, Plus, Truck, AlertTriangle, CheckCircle, ArrowDownRight, Trash2, Layers, Shirt, RefreshCw, Edit3 } from 'lucide-react';
+import { Package, Plus, Truck, AlertTriangle, CheckCircle, ArrowDownRight, Trash2, Layers, Shirt, RefreshCw, Edit3, CheckCircle2, Inbox } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function StockItems({ onStockUpdate }) {
@@ -48,7 +48,7 @@ export default function StockItems({ onStockUpdate }) {
         const [resStock, resInward, resProc, resDesigns, resFG] = await Promise.all([
           supabase.from('stock_items').select('*').order('name'),
           supabase.from('fabric_inward').select('*, stock_items(name)').order('inward_id', { ascending: false }).limit(50),
-          supabase.from('fabric_procurement').select('*, stock_items(name)').order('procurement_id', { ascending: false }).limit(50),
+          supabase.from('fabric_procurement').select('*, stock_items(name)').order('procurement_id', { ascending: false }),
           supabase.from('designs').select('*').order('name'),
           supabase.from('finished_goods_stock').select('*')
         ]);
@@ -191,6 +191,52 @@ export default function StockItems({ onStockUpdate }) {
     }
   };
 
+  // Mark Supplier Procurement as Received & Automatically Inward to Stock
+  const handleMarkProcurementReceived = async (proc) => {
+    if (!window.confirm(`Confirm receipt of ${proc.quantity_ordered} meters from ${proc.supplier}?\n\nThis will automatically add ${proc.quantity_ordered} meters to ${proc.stock_item_name} stock balance.`)) {
+      return;
+    }
+
+    setLoading(true);
+    try {
+      if (isSupabaseConfigured) {
+        // 1. Update procurement status to 'Received'
+        await supabase
+          .from('fabric_procurement')
+          .update({ status: 'Received' })
+          .eq('procurement_id', proc.procurement_id);
+
+        // 2. Insert into fabric_inward
+        await supabase
+          .from('fabric_inward')
+          .insert([{
+            stock_item_id: proc.stock_item_id,
+            quantity: parseFloat(proc.quantity_ordered),
+            supplier: proc.supplier,
+            cost: 0,
+            date_received: new Date().toISOString().split('T')[0]
+          }]);
+
+        // 3. Increment stock_items current_balance
+        const currentItem = stockItems.find(s => s.stock_item_id === proc.stock_item_id);
+        const newBalance = (parseFloat(currentItem?.current_balance) || 0) + parseFloat(proc.quantity_ordered);
+
+        await supabase
+          .from('stock_items')
+          .update({ current_balance: newBalance })
+          .eq('stock_item_id', proc.stock_item_id);
+      }
+
+      setSuccessMsg(`✅ Procurement PO #${proc.procurement_id} received! Added ${proc.quantity_ordered}m to ${proc.stock_item_name}.`);
+      setTimeout(() => setSuccessMsg(''), 4000);
+      loadAllData();
+    } catch (err) {
+      alert(`Error receiving procurement: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleUpdateFinishedStock = async (e) => {
     e.preventDefault();
     if (!selectedDesignId || !finishedQtyChange) return setError('Design and quantity required');
@@ -275,7 +321,7 @@ export default function StockItems({ onStockUpdate }) {
 
       {successMsg && (
         <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.75rem 1rem', borderRadius: '0.5rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '600' }}>
-          <CheckCircle size={18} /> {successMsg}
+          <CheckCircle2 size={18} /> {successMsg}
         </div>
       )}
 
@@ -311,9 +357,9 @@ export default function StockItems({ onStockUpdate }) {
 
           {/* Pending Procurements */}
           <div className="card">
-            <h3 className="card-title">Pending Supplier Procurements</h3>
+            <h3 className="card-title">Supplier Procurements (Purchase Orders)</h3>
             {procurementList.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No pending supplier orders currently.</p>
+              <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No supplier orders currently.</p>
             ) : (
               <div className="table-container">
                 <table>
@@ -325,19 +371,43 @@ export default function StockItems({ onStockUpdate }) {
                       <th>Supplier</th>
                       <th>Expected Arrival</th>
                       <th>Status</th>
+                      <th>Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {procurementList.map((p) => (
-                      <tr key={p.procurement_id}>
-                        <td style={{ fontWeight: '700' }}>#{p.procurement_id}</td>
-                        <td>{p.stock_item_name}</td>
-                        <td><strong>{p.quantity_ordered} meters</strong></td>
-                        <td>{p.supplier}</td>
-                        <td>{p.expected_date}</td>
-                        <td><span className="badge badge-issued">{p.status}</span></td>
-                      </tr>
-                    ))}
+                    {procurementList.map((p) => {
+                      const isPending = p.status === 'Pending';
+                      return (
+                        <tr key={p.procurement_id}>
+                          <td style={{ fontWeight: '700' }}>#{p.procurement_id}</td>
+                          <td>{p.stock_item_name}</td>
+                          <td><strong>{p.quantity_ordered} meters</strong></td>
+                          <td>{p.supplier}</td>
+                          <td>{p.expected_date}</td>
+                          <td>
+                            <span className={`badge ${isPending ? 'badge-issued' : 'badge-packed'}`}>
+                              {p.status}
+                            </span>
+                          </td>
+                          <td>
+                            {isPending ? (
+                              <button
+                                className="btn btn-success btn-sm"
+                                style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                                onClick={() => handleMarkProcurementReceived(p)}
+                                disabled={loading}
+                              >
+                                <Inbox size={14} /> Mark Received & Add to Stock
+                              </button>
+                            ) : (
+                              <span style={{ color: '#10b981', fontSize: '0.8rem', fontWeight: '700' }}>
+                                ✓ Added to Stock
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { ShoppingBag, Plus, Edit2, AlertCircle, Scissors, History, RefreshCw, UserPlus, CheckCircle, AlertTriangle, XCircle, CheckCircle2, Ban, ArrowRight, Package, Trash2, Layers } from 'lucide-react';
+import { ShoppingBag, Plus, Edit2, AlertCircle, Scissors, History, RefreshCw, UserPlus, CheckCircle, AlertTriangle, XCircle, CheckCircle2, Ban, ArrowRight, Package, Trash2, Layers, Calendar, Clock, ChevronRight, Eye } from 'lucide-react';
 import FabricIssueModal from './FabricIssueModal';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function OrderManagement({ designs = [], parties = [], karigars = [], onOrdersUpdate }) {
   const [orders, setOrders] = useState([]);
+  const [selectedOrderDetails, setSelectedOrderDetails] = useState(null); // Active Order Modal for Details
 
   // Create Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -94,24 +95,40 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
                 total_fabric_required: totalRequired,
                 total_fabric_issued: alreadyIssued,
                 pending_fabric_meters: pendingMeters,
-                is_partially_issued: isPartiallyIssued
+                is_partially_issued: isPartiallyIssued,
+                issues_history: itemIssues
               };
             });
 
-          // Compute distinct design summary
+          // Compute distinct designs summary & total fabric metrics
           const distinctDesigns = Array.from(new Set(items.map(it => it.design_name)));
           const designSummary = distinctDesigns.length > 0 ? distinctDesigns.join(' + ') : (singleDesign ? singleDesign.name : 'Custom Order');
+          
+          const totalOrderRequiredMeters = items.reduce((sum, it) => sum + (it.total_fabric_required || 0), 0);
+          const totalOrderIssuedMeters = items.reduce((sum, it) => sum + (it.total_fabric_issued || 0), 0);
+          const totalOrderPendingMeters = items.reduce((sum, it) => sum + (it.pending_fabric_meters || 0), 0);
+          const hasPendingFabric = items.some(it => it.is_partially_issued);
 
           return {
             ...o,
             party_name: party ? party.name : 'Stock Pool',
             design_name: designSummary,
+            total_required_meters: totalOrderRequiredMeters,
+            total_issued_meters: totalOrderIssuedMeters,
+            total_pending_meters: totalOrderPendingMeters,
+            has_pending_fabric: hasPendingFabric,
             items
           };
         });
 
         setOrders(formatted);
         if (onOrdersUpdate) onOrdersUpdate(formatted);
+
+        // Update selected order details if currently open
+        if (selectedOrderDetails) {
+          const refreshed = formatted.find(ord => ord.order_id === selectedOrderDetails.order_id);
+          if (refreshed) setSelectedOrderDetails(refreshed);
+        }
       }
     } catch (err) {
       console.error('Error fetching orders:', err);
@@ -170,6 +187,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
     setShowCancelModal(true);
   };
 
+  // SEQUENTIAL ORDER ID GENERATOR (e.g. ORD-2026-001, ORD-2026-002)
   const handleCreateOrder = async (e) => {
     e.preventDefault();
     if (!expectedDelivery) {
@@ -197,7 +215,26 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
       if (isSupabaseConfigured) {
         const totalPcs = orderDesigns.reduce((sum, d) => sum + parseInt(d.qty || 0), 0);
         const year = new Date().getFullYear();
-        const orderId = `ORD-${year}-${Date.now().toString().slice(-4)}`;
+
+        // Query highest sequence for the current year
+        const { data: existingOrders } = await supabase
+          .from('orders')
+          .select('order_id')
+          .ilike('order_id', `ORD-${year}-%`)
+          .order('order_id', { ascending: false })
+          .limit(1);
+
+        let nextSeq = 1;
+        if (existingOrders && existingOrders.length > 0) {
+          const lastId = existingOrders[0].order_id;
+          const parts = lastId.split('-');
+          if (parts.length === 3) {
+            const parsedNum = parseInt(parts[2], 10);
+            if (!isNaN(parsedNum)) nextSeq = parsedNum + 1;
+          }
+        }
+        const seqStr = String(nextSeq).padStart(3, '0');
+        const orderId = `ORD-${year}-${seqStr}`;
 
         // 1. Insert master order record
         const { error: oErr } = await supabase.from('orders').insert([{
@@ -242,9 +279,9 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         // 3. Write audit log
         await supabase.from('order_edit_history').insert([{
           order_id: orderId,
-          field_changed: 'Order Created (Multi-Design)',
+          field_changed: 'Order Created (Sequential)',
           old_value: 'None',
-          new_value: `Created ${jobType} containing ${orderDesigns.length} Design(s) (${totalPcs} total pcs)`,
+          new_value: `Created ${jobType} #${orderId} with ${orderDesigns.length} Design(s) (${totalPcs} total pcs)`,
           changed_by: 'Admin'
         }]);
       }
@@ -278,7 +315,6 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         if (rpcErr) {
           console.warn('RPC note, executing manual fallback:', rpcErr);
 
-          // Update orders
           await supabase.from('orders').update({
             party_id: editOrderObj.job_type === 'Stock Production' ? null : (editPartyId ? parseInt(editPartyId) : null),
             source: editSource,
@@ -286,12 +322,10 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
             expected_delivery: editExpectedDelivery
           }).eq('order_id', editOrderObj.order_id);
 
-          // Update line items quantity
           await supabase.from('order_line_items').update({
             qty_ordered: parseInt(editTotalQty)
           }).eq('order_id', editOrderObj.order_id);
 
-          // Audit log
           await supabase.from('order_edit_history').insert([{
             order_id: editOrderObj.order_id,
             field_changed: 'Order Details Edited',
@@ -468,14 +502,14 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         <div className="card-title">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <ShoppingBag color="var(--primary)" size={24} />
-            <span>Order Management & Multi-Karigar Kitting</span>
+            <span>Orders & Production Batches</span>
           </div>
           <button className="btn btn-primary" onClick={openCreateModal}>
             <Plus size={16} /> Create New Order (Multi-Design)
           </button>
         </div>
         <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-          Orders split into line items per karigar. Supports multiple garment designs in a single order, multi-tranche fabric issue, and full lifecycle tracking.
+          Sequential Order IDs (`ORD-YYYY-XXX`). Click any order card to view its component breakdown, issue fabric in tranches, and manage production workflow.
         </p>
       </div>
 
@@ -490,7 +524,7 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a', marginBottom: '1.25rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#92400e', fontWeight: '700', marginBottom: '0.5rem' }}>
             <AlertTriangle size={18} color="#d97706" />
-            <span>ATTENTION: {pendingFabricLineItems.length} Component(s) Have Pending Fabric To Issue</span>
+            <span>ATTENTION: {pendingFabricLineItems.length} Component(s) Have Pending Fabric Remaining</span>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.85rem' }}>
             {pendingFabricLineItems.map(item => (
@@ -502,152 +536,238 @@ export default function OrderManagement({ designs = [], parties = [], karigars =
         </div>
       )}
 
-      {/* Orders List */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-        {orders.length === 0 ? (
-          <div className="card" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
-            <ShoppingBag size={48} color="var(--text-muted)" style={{ marginBottom: '0.75rem' }} />
-            <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Orders Created Yet</h3>
-            <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1.25rem' }}>
-              Create single or multi-design customer orders or stock production runs.
-            </p>
-            <button className="btn btn-primary" onClick={openCreateModal}>
-              <Plus size={16} /> Create First Order
-            </button>
-          </div>
-        ) : (
-          orders.map((order) => {
+      {/* ================= MODERN CLEAN ORDER CARDS GRID ================= */}
+      {orders.length === 0 ? (
+        <div className="card" style={{ textAlign: 'center', padding: '3.5rem 1rem' }}>
+          <ShoppingBag size={48} color="var(--text-muted)" style={{ marginBottom: '0.75rem' }} />
+          <h3 style={{ fontSize: '1.15rem', fontWeight: '700' }}>No Orders Created Yet</h3>
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1.25rem' }}>
+            Create your first single or multi-design customer order or stock production run.
+          </p>
+          <button className="btn btn-primary" onClick={openCreateModal}>
+            <Plus size={16} /> Create First Order
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '1.25rem' }}>
+          {orders.map((order) => {
             const isCancelled = order.status.startsWith('Cancelled');
             const isDiverted = order.status.includes('Diverted to Stock');
+            const isFullyDispatched = order.status === 'Dispatched' || order.status === 'Closed';
+            const fabricPercent = order.total_required_meters > 0 ? Math.min(100, Math.round((order.total_issued_meters / order.total_required_meters) * 100)) : 0;
 
             return (
-              <div key={order.order_id} className="card" style={{ marginBottom: 0, border: isCancelled ? '1px solid #fca5a5' : isDiverted ? '1px solid #93c5fd' : '1px solid var(--border)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '0.75rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.875rem', marginBottom: '0.875rem' }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
-                      <h3 style={{ fontSize: '1.15rem', fontWeight: '800', color: 'var(--text-main)' }}>{order.order_id}</h3>
-                      <span className="badge badge-issued">{order.job_type}</span>
-                      <span className={`badge ${isCancelled ? 'badge-pending' : isDiverted ? 'badge-fabrication' : 'badge-packed'}`}>
-                        {order.status}
+              <div
+                key={order.order_id}
+                className="card"
+                style={{
+                  marginBottom: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  border: isCancelled ? '1px solid #fca5a5' : isDiverted ? '1px solid #93c5fd' : order.has_pending_fabric ? '1px solid #fde68a' : '1px solid var(--border)',
+                  boxShadow: '0 2px 4px rgba(0,0,0,0.02)',
+                  transition: 'transform 0.15s ease, box-shadow 0.15s ease',
+                  cursor: 'pointer'
+                }}
+                onClick={() => setSelectedOrderDetails(order)}
+              >
+                <div>
+                  {/* Card Header */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <h3 style={{ fontSize: '1.1rem', fontWeight: '900', color: 'var(--text-main)' }}>{order.order_id}</h3>
+                        <span className="badge badge-issued" style={{ fontSize: '0.7rem' }}>{order.job_type}</span>
+                      </div>
+                      <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.2rem', fontWeight: '600' }}>
+                        {order.party_name}
+                      </div>
+                    </div>
+
+                    <span className={`badge ${isCancelled ? 'badge-pending' : isDiverted ? 'badge-fabrication' : isFullyDispatched ? 'badge-packed' : order.has_pending_fabric ? 'badge-pending' : 'badge-issued'}`} style={{ fontSize: '0.725rem' }}>
+                      {order.status}
+                    </span>
+                  </div>
+
+                  {/* Design & Quantity Summary */}
+                  <div style={{ background: '#f8fafc', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '0.75rem', border: '1px solid var(--border)' }}>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: '700' }}>
+                      Garment Designs ({order.items?.length || 0} Components)
+                    </div>
+                    <div style={{ fontSize: '0.95rem', fontWeight: '800', color: 'var(--primary)', marginTop: '0.2rem' }}>
+                      {order.design_name}
+                    </div>
+                    <div style={{ fontSize: '1.25rem', fontWeight: '900', color: 'var(--text-main)', marginTop: '0.35rem' }}>
+                      {order.total_qty} <span style={{ fontSize: '0.85rem', fontWeight: '600', color: 'var(--text-muted)' }}>Pieces Ordered</span>
+                    </div>
+                  </div>
+
+                  {/* Fabric Issue Progress Bar */}
+                  <div style={{ marginBottom: '0.875rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.775rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>
+                      <span>Fabric Issued: <strong>{order.total_issued_meters}m / {order.total_required_meters}m</strong></span>
+                      <span style={{ fontWeight: '700', color: order.has_pending_fabric ? '#b45309' : '#10b981' }}>
+                        {fabricPercent}%
                       </span>
                     </div>
-                    <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                      Party: <strong style={{ color: 'var(--text-main)' }}>{order.party_name}</strong> | Design(s): <strong style={{ color: 'var(--primary)' }}>{order.design_name}</strong> | Total: <strong>{order.total_qty} pcs</strong> | Delivery: <strong>{order.expected_delivery}</strong>
+                    <div style={{ width: '100%', height: '6px', background: '#e2e8f0', borderRadius: '3px', overflow: 'hidden' }}>
+                      <div style={{ width: `${fabricPercent}%`, height: '100%', background: order.has_pending_fabric ? '#d97706' : '#10b981', transition: 'width 0.3s ease' }} />
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                    {!isCancelled && (
-                      <>
-                        <button className="btn btn-secondary btn-sm" onClick={() => openEditModal(order)}>
-                          <Edit2 size={14} /> Edit Order
-                        </button>
-                        <button className="btn btn-secondary btn-sm" style={{ color: '#b91c1c' }} onClick={() => openCancelModal(order)}>
-                          <Ban size={14} /> Cancel Order
-                        </button>
-                      </>
-                    )}
-                    <button className="btn btn-secondary btn-sm" onClick={() => viewHistory(order)}>
-                      <History size={14} /> Audit Trail
-                    </button>
+                  {/* Due Date Info */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
+                    <Calendar size={14} color="var(--primary)" />
+                    <span>Target Delivery: <strong style={{ color: 'var(--text-main)' }}>{order.expected_delivery}</strong></span>
                   </div>
                 </div>
 
-                {/* Line Items Split Per Karigar & Design */}
-                <div>
-                  <h4 style={{ fontSize: '0.775rem', fontWeight: '700', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-                    Garment Components & Multi-Tranche Fabric Status
-                  </h4>
-
-                  <div className="table-container">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Design & Component</th>
-                          <th>Assigned Karigar</th>
-                          <th>Target Qty</th>
-                          <th>Fabric Breakdown</th>
-                          <th>Fabric Status</th>
-                          <th>Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {order.items?.map((item) => {
-                          const hasNoIssue = item.total_fabric_issued === 0;
-                          const isPartial = item.is_partially_issued;
-                          const isFullyIssued = item.total_fabric_issued > 0 && !isPartial;
-
-                          return (
-                            <tr key={item.line_item_id}>
-                              <td>
-                                <span className="badge badge-issued" style={{ marginRight: '0.4rem', fontSize: '0.7rem' }}>
-                                  {item.design_name}
-                                </span>
-                                <strong style={{ color: 'var(--text-main)' }}>{item.item_name}</strong>
-                              </td>
-                              <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
-                              <td><strong>{item.qty_ordered} pcs</strong></td>
-                              <td style={{ fontSize: '0.825rem' }}>
-                                <div>{item.fabric_type} ({item.fabric_qty_per_piece}m/pc)</div>
-                                <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.15rem' }}>
-                                  Req: <strong>{item.total_fabric_required}m</strong> | Issued: <strong style={{ color: '#16a34a' }}>{item.total_fabric_issued}m</strong>
-                                  {item.pending_fabric_meters > 0 && isPartial && (
-                                    <span style={{ color: '#b45309', fontWeight: '700' }}> | Pending: {item.pending_fabric_meters}m</span>
-                                  )}
-                                </div>
-                              </td>
-                              <td>
-                                {hasNoIssue && <span className="badge badge-pending">Fabric Not Issued</span>}
-                                {isPartial && (
-                                  <span className="badge" style={{ background: '#fef3c7', color: '#b45309' }}>
-                                    ⚠️ Partial ({item.total_fabric_issued}m / {item.pending_fabric_meters}m Pend)
-                                  </span>
-                                )}
-                                {isFullyIssued && <span className="badge badge-packed">✓ Fabric Issued ({item.total_fabric_issued}m)</span>}
-                                {item.status === 'Cancelled' && <span className="badge badge-pending">Cancelled</span>}
-                              </td>
-                              <td>
-                                {!isCancelled && (
-                                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                                    <button
-                                      className={`btn btn-sm ${isPartial ? 'btn-warning' : 'btn-primary'}`}
-                                      onClick={() => setSelectedLineItemForIssue(item)}
-                                    >
-                                      <Scissors size={14} /> {isPartial ? `Issue Remaining (${item.pending_fabric_meters}m)` : hasNoIssue ? 'Issue Fabric / Kitting' : 'View / Issue More'}
-                                    </button>
-
-                                    {isPartial && (
-                                      <button
-                                        className="btn btn-secondary btn-sm"
-                                        style={{ color: '#b91c1c' }}
-                                        title="Close fabric issue and waive remaining meters"
-                                        onClick={() => handleCloseFabricIssue(item)}
-                                      >
-                                        <XCircle size={14} /> Close Issue (Waive {item.pending_fabric_meters}m)
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                {/* Bottom View Button */}
+                <button
+                  className="btn btn-secondary btn-sm"
+                  style={{ width: '100%', justifyContent: 'center', fontWeight: '700', border: '1px solid var(--border)' }}
+                  onClick={(e) => { e.stopPropagation(); setSelectedOrderDetails(order); }}
+                >
+                  <Eye size={14} /> View Order & Issue Fabric ({order.items?.length || 0} Components)
+                </button>
               </div>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
 
-      {/* MULTI-DESIGN CREATE ORDER MODAL */}
+      {/* ================= ORDER DETAILS MODAL / DRAWER ================= */}
+      {selectedOrderDetails && (
+        <div className="modal-overlay" onClick={() => setSelectedOrderDetails(null)}>
+          <div className="modal-card" style={{ maxWidth: '850px', width: '95%' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                  <h3 className="modal-title" style={{ fontSize: '1.3rem' }}>{selectedOrderDetails.order_id}</h3>
+                  <span className="badge badge-issued">{selectedOrderDetails.job_type}</span>
+                  <span className="badge badge-packed">{selectedOrderDetails.status}</span>
+                </div>
+                <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                  Party: <strong style={{ color: 'var(--text-main)' }}>{selectedOrderDetails.party_name}</strong> | Target Delivery: <strong>{selectedOrderDetails.expected_delivery}</strong>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                {!selectedOrderDetails.status.startsWith('Cancelled') && (
+                  <>
+                    <button className="btn btn-secondary btn-sm" onClick={() => openEditModal(selectedOrderDetails)}>
+                      <Edit2 size={14} /> Edit
+                    </button>
+                    <button className="btn btn-secondary btn-sm" style={{ color: '#b91c1c' }} onClick={() => openCancelModal(selectedOrderDetails)}>
+                      <Ban size={14} /> Cancel
+                    </button>
+                  </>
+                )}
+                <button className="btn btn-secondary btn-sm" onClick={() => viewHistory(selectedOrderDetails)}>
+                  <History size={14} /> Audit Trail
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={() => setSelectedOrderDetails(null)}>✕</button>
+              </div>
+            </div>
+
+            {/* Components & Fabric Breakdown Table */}
+            <div style={{ marginTop: '0.5rem' }}>
+              <h4 style={{ fontSize: '0.85rem', fontWeight: '800', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: '0.75rem' }}>
+                Garment Components, Karigar Assignment & Fabric Kitting
+              </h4>
+
+              <div className="table-container">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Design & Component</th>
+                      <th>Assigned Karigar</th>
+                      <th>Target Qty</th>
+                      <th>Fabric Breakdown</th>
+                      <th>Fabric Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedOrderDetails.items?.map((item) => {
+                      const hasNoIssue = item.total_fabric_issued === 0;
+                      const isPartial = item.is_partially_issued;
+                      const isFullyIssued = item.total_fabric_issued > 0 && !isPartial;
+
+                      return (
+                        <tr key={item.line_item_id}>
+                          <td>
+                            <span className="badge badge-issued" style={{ marginRight: '0.4rem', fontSize: '0.7rem' }}>
+                              {item.design_name}
+                            </span>
+                            <strong style={{ color: 'var(--text-main)' }}>{item.item_name}</strong>
+                          </td>
+                          <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
+                          <td><strong>{item.qty_ordered} pcs</strong></td>
+                          <td style={{ fontSize: '0.825rem' }}>
+                            <div>{item.fabric_type} ({item.fabric_qty_per_piece}m/pc)</div>
+                            <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.15rem' }}>
+                              Req: <strong>{item.total_fabric_required}m</strong> | Issued: <strong style={{ color: '#16a34a' }}>{item.total_fabric_issued}m</strong>
+                              {item.pending_fabric_meters > 0 && isPartial && (
+                                <span style={{ color: '#b45309', fontWeight: '700' }}> | Pending: {item.pending_fabric_meters}m</span>
+                              )}
+                            </div>
+                          </td>
+                          <td>
+                            {hasNoIssue && <span className="badge badge-pending">Fabric Not Issued</span>}
+                            {isPartial && (
+                              <span className="badge" style={{ background: '#fef3c7', color: '#b45309' }}>
+                                ⚠️ Partial ({item.total_fabric_issued}m / {item.pending_fabric_meters}m Pend)
+                              </span>
+                            )}
+                            {isFullyIssued && <span className="badge badge-packed">✓ Issued ({item.total_fabric_issued}m)</span>}
+                            {item.status === 'Cancelled' && <span className="badge badge-pending">Cancelled</span>}
+                          </td>
+                          <td>
+                            {!selectedOrderDetails.status.startsWith('Cancelled') && (
+                              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                <button
+                                  className={`btn btn-sm ${isPartial ? 'btn-warning' : 'btn-primary'}`}
+                                  onClick={() => setSelectedLineItemForIssue(item)}
+                                >
+                                  <Scissors size={14} /> {isPartial ? `Issue Tranche (${item.pending_fabric_meters}m)` : hasNoIssue ? 'Issue Fabric / Kitting' : 'View / Issue More'}
+                                </button>
+
+                                {isPartial && (
+                                  <button
+                                    className="btn btn-secondary btn-sm"
+                                    style={{ color: '#b91c1c' }}
+                                    title="Close fabric issue and waive remaining meters"
+                                    onClick={() => handleCloseFabricIssue(item)}
+                                  >
+                                    <XCircle size={14} /> Waive ({item.pending_fabric_meters}m)
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1.25rem' }}>
+              <button className="btn btn-secondary" onClick={() => setSelectedOrderDetails(null)}>Close View</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MULTI-DESIGN CREATE ORDER MODAL ================= */}
       {showCreateModal && (
         <div className="modal-overlay">
           <div className="modal-card" style={{ maxWidth: '680px' }}>
             <div className="modal-header">
-              <h3 className="modal-title">Create New Order (Multi-Design Support)</h3>
+              <h3 className="modal-title">Create New Order (Sequential Order ID)</h3>
               <button className="btn btn-secondary btn-sm" onClick={() => setShowCreateModal(false)}>✕</button>
             </div>
 

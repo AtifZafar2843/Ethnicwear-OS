@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { LayoutDashboard, Layers, Package, ShoppingBag, Scissors, ShieldCheck, UserCheck, Users, LogOut, Shield } from 'lucide-react';
 import OwnerDashboard from './components/OwnerDashboard';
 import DesignMaster from './components/DesignMaster';
@@ -15,24 +15,51 @@ export default function App() {
   const [userProfile, setUserProfile] = useState(null); // { id, name, role, phone }
   const [authChecking, setAuthChecking] = useState(isSupabaseConfigured);
   
-  const [activeRole, setActiveRole] = useState('Owner'); // 'Owner', 'Coordinator', or 'Karigar_<karigar_id>'
-  const [activeTab, setActiveTab] = useState('dashboard');
+  // Persist active tab across browser tab switching
+  const [activeRole, setActiveRole] = useState(() => localStorage.getItem('ethnicwear_active_role') || 'Owner');
+  const [activeTab, setActiveTab] = useState(() => localStorage.getItem('ethnicwear_active_tab') || 'dashboard');
   
   const [karigars, setKarigars] = useState([]);
   const [stockItems, setStockItems] = useState([]);
   const [designs, setDesigns] = useState([]);
   const [parties, setParties] = useState([]);
+  
+  const isInitialLoadDone = useRef(false);
+
+  const handleTabChange = (newTab) => {
+    setActiveTab(newTab);
+    localStorage.setItem('ethnicwear_active_tab', newTab);
+  };
+
+  const handleRoleChange = (newRole) => {
+    setActiveRole(newRole);
+    localStorage.setItem('ethnicwear_active_role', newRole);
+    if (newRole.startsWith('Karigar_')) {
+      handleTabChange('karigar');
+    } else if (newRole === 'Coordinator' && activeTab === 'dashboard') {
+      handleTabChange('orders');
+    } else if (newRole === 'Owner' && activeTab === 'karigar') {
+      handleTabChange('dashboard');
+    }
+  };
 
   // Check Supabase Auth Session and fetch Profile Role
-  const checkSessionAndProfile = async (currentSession) => {
+  const checkSessionAndProfile = async (currentSession, isAuthEvent = false) => {
     if (!currentSession) {
       setSession(null);
       setUserProfile(null);
       setAuthChecking(false);
+      isInitialLoadDone.current = false;
       return;
     }
 
     setSession(currentSession);
+
+    // If initial load was already done and it's just a background token refresh event, don't reset anything
+    if (isInitialLoadDone.current && isAuthEvent) {
+      return;
+    }
+
     try {
       if (isSupabaseConfigured) {
         // Fetch user profile from public.profiles
@@ -50,43 +77,50 @@ export default function App() {
           setUserProfile(profile);
 
           if (profile.role === 'Karigar') {
-            // Find linked karigar record
             const matchingKarigar = (kData || []).find(k => k.user_id === profile.id || k.name.toLowerCase() === profile.name.toLowerCase() || (profile.phone && k.contact_number === profile.phone));
-            if (matchingKarigar) {
-              setActiveRole(`Karigar_${matchingKarigar.karigar_id}`);
-            } else if (kData && kData.length > 0) {
-              setActiveRole(`Karigar_${kData[0].karigar_id}`);
-            }
-            setActiveTab('karigar');
+            const karigarRoleId = matchingKarigar ? `Karigar_${matchingKarigar.karigar_id}` : (kData && kData.length > 0 ? `Karigar_${kData[0].karigar_id}` : 'Karigar_1');
+            
+            setActiveRole(karigarRoleId);
+            handleTabChange('karigar');
           } else if (profile.role === 'Coordinator') {
-            setActiveRole('Coordinator');
-            setActiveTab('orders');
+            if (!isInitialLoadDone.current) {
+              setActiveRole('Coordinator');
+              if (activeTab === 'dashboard') handleTabChange('orders');
+            }
           } else {
-            setActiveRole('Owner');
-            setActiveTab('dashboard');
+            if (!isInitialLoadDone.current) {
+              const savedTab = localStorage.getItem('ethnicwear_active_tab');
+              if (!savedTab) handleTabChange('dashboard');
+            }
           }
         } else {
-          // Default to Owner if no explicit profile row
           setUserProfile({ role: 'Owner', name: currentSession.user.email?.split('@')[0] || 'Admin' });
-          setActiveRole('Owner');
-          setActiveTab('dashboard');
         }
       }
     } catch (err) {
       console.warn('Error fetching profile:', err);
     } finally {
       setAuthChecking(false);
+      isInitialLoadDone.current = true;
     }
   };
 
   useEffect(() => {
     if (isSupabaseConfigured) {
       supabase.auth.getSession().then(({ data: { session: currentSession } }) => {
-        checkSessionAndProfile(currentSession);
+        checkSessionAndProfile(currentSession, false);
       });
 
-      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, currentSession) => {
-        checkSessionAndProfile(currentSession);
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((event, currentSession) => {
+        // Prevent re-running tab resets on focus/TOKEN_REFRESHED
+        if (event === 'SIGNED_OUT') {
+          checkSessionAndProfile(null, true);
+        } else if (event === 'SIGNED_IN') {
+          checkSessionAndProfile(currentSession, false);
+        } else {
+          // Token refreshed in background - silently update session
+          if (currentSession) setSession(currentSession);
+        }
       });
 
       return () => subscription.unsubscribe();
@@ -134,8 +168,11 @@ export default function App() {
     if (isSupabaseConfigured) {
       await supabase.auth.signOut();
     }
+    localStorage.removeItem('ethnicwear_active_tab');
+    localStorage.removeItem('ethnicwear_active_role');
     setSession(null);
     setUserProfile(null);
+    isInitialLoadDone.current = false;
   };
 
   if (authChecking) {
@@ -187,17 +224,7 @@ export default function App() {
             <div className="role-switcher">
               <UserCheck size={16} color="#a5b4fc" />
               <span style={{ fontSize: '0.75rem', color: '#a5b4fc', textTransform: 'uppercase', fontWeight: '700' }}>Simulate View:</span>
-              <select value={activeRole} onChange={(e) => {
-                const role = e.target.value;
-                setActiveRole(role);
-                if (role.startsWith('Karigar_')) {
-                  setActiveTab('karigar');
-                } else if (role === 'Coordinator' && activeTab === 'dashboard') {
-                  setActiveTab('orders');
-                } else if (role === 'Owner') {
-                  setActiveTab('dashboard');
-                }
-              }}>
+              <select value={activeRole} onChange={(e) => handleRoleChange(e.target.value)}>
                 <option value="Owner">👑 Owner (Admin)</option>
                 <option value="Coordinator">📋 Coordinator</option>
                 {karigars.map(k => (
@@ -235,7 +262,7 @@ export default function App() {
           {isOwnerUser && activeRole === 'Owner' && (
             <button
               className={`tab-btn ${activeTab === 'dashboard' ? 'active' : ''}`}
-              onClick={() => setActiveTab('dashboard')}
+              onClick={() => handleTabChange('dashboard')}
             >
               <LayoutDashboard size={18} /> Owner Dashboard
             </button>
@@ -243,35 +270,35 @@ export default function App() {
 
           <button
             className={`tab-btn ${activeTab === 'karigars' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('karigars'); fetchAllMasterData(); }}
+            onClick={() => { handleTabChange('karigars'); fetchAllMasterData(); }}
           >
             <Users size={18} /> Team & Logins
           </button>
 
           <button
             className={`tab-btn ${activeTab === 'designs' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('designs'); fetchAllMasterData(); }}
+            onClick={() => { handleTabChange('designs'); fetchAllMasterData(); }}
           >
             <Layers size={18} /> Design Master (BOM)
           </button>
 
           <button
             className={`tab-btn ${activeTab === 'stock' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('stock'); fetchAllMasterData(); }}
+            onClick={() => { handleTabChange('stock'); fetchAllMasterData(); }}
           >
             <Package size={18} /> Stock & Inventory
           </button>
 
           <button
             className={`tab-btn ${activeTab === 'orders' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('orders'); fetchAllMasterData(); }}
+            onClick={() => { handleTabChange('orders'); fetchAllMasterData(); }}
           >
             <ShoppingBag size={18} /> Orders & Kitting
           </button>
 
           <button
             className={`tab-btn ${activeTab === 'qc' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('qc'); fetchAllMasterData(); }}
+            onClick={() => { handleTabChange('qc'); fetchAllMasterData(); }}
           >
             <ShieldCheck size={18} /> QC & Dispatch
           </button>
