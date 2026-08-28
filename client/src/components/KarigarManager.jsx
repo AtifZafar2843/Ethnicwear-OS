@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Users, Plus, Phone, Briefcase, Trash2, AlertCircle, CheckCircle, Mail, Lock, Shield, UserCheck, Key, RefreshCw } from 'lucide-react';
+import { Users, Plus, Phone, Briefcase, Trash2, AlertCircle, CheckCircle, Mail, Lock, Shield, UserCheck, Key, RefreshCw, Scissors, Sparkles } from 'lucide-react';
 import { createClient } from '@supabase/supabase-js';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
@@ -72,7 +72,6 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
 
     try {
       if (isSupabaseConfigured && supabaseUrl && supabaseAnonKey) {
-        // Create an isolated standalone client to register the Auth User in Supabase without disturbing admin session
         const tempClient = createClient(supabaseUrl, supabaseAnonKey, {
           auth: {
             persistSession: false,
@@ -110,7 +109,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
           });
         }
 
-        // 3. If Karigar, safely check if DB trigger already inserted it to avoid double entry!
+        // 3. If Karigar, safely check if DB trigger already inserted it to avoid double entry
         if (userRoleToAdd === 'Karigar' && newUserId) {
           const { data: existingKarigar } = await supabase
             .from('karigars')
@@ -125,7 +124,6 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
               user_id: newUserId
             }]);
           } else {
-            // Update contact number and user_id if already present
             await supabase.from('karigars').update({
               contact_number: contactNumber.trim(),
               user_id: newUserId
@@ -165,9 +163,16 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
       {/* Header Card */}
       <div className="card">
         <div className="card-title">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Users color="var(--primary)" size={24} />
-            <span>Team & User Login Management</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+            <div style={{ background: 'var(--primary-subtle)', padding: '0.5rem', borderRadius: 'var(--radius-md)' }}>
+              <Users color="var(--primary)" size={24} />
+            </div>
+            <div>
+              <h2 style={{ fontSize: '1.25rem', fontWeight: '800', color: 'var(--text-main)' }}>Team & User Authentication</h2>
+              <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '500' }}>
+                Manage artisans and production coordinators with secure role-isolated workspaces
+              </span>
+            </div>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button className="btn btn-primary" onClick={() => openAddModal('Karigar')}>
@@ -178,9 +183,6 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
             </button>
           </div>
         </div>
-        <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-          Register your workshop team here. Each registered member gets an official account in Supabase Auth to log in to their assigned workspace.
-        </p>
 
         {/* Sub-tab navigation */}
         <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1rem', borderBottom: '1px solid var(--border)', paddingBottom: '0.5rem' }}>
@@ -188,19 +190,19 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
             className={`btn btn-sm ${activeSubTab === 'karigars' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setActiveSubTab('karigars')}
           >
-            🧵 Karigars & Artisans ({karigars.length})
+            <Scissors size={14} /> Karigars & Artisans ({karigars.length})
           </button>
           <button
             className={`btn btn-sm ${activeSubTab === 'coordinators' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setActiveSubTab('coordinators')}
           >
-            📋 Production Coordinators ({coordinators.length})
+            <Shield size={14} /> Production Coordinators ({coordinators.length})
           </button>
         </div>
       </div>
 
       {successMsg && (
-        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.875rem 1rem', borderRadius: '0.625rem', marginBottom: '1.25rem', display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontWeight: '600', whiteSpace: 'pre-line' }}>
+        <div style={{ background: '#d1fae5', color: '#065f46', padding: '0.875rem 1rem', borderRadius: 'var(--radius-lg)', marginBottom: '1.25rem', display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontWeight: '600', whiteSpace: 'pre-line', border: '1px solid #a7f3d0' }}>
           <CheckCircle size={18} style={{ marginTop: '0.2rem', flexShrink: 0 }} />
           <span>{successMsg}</span>
         </div>
@@ -210,9 +212,9 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
       {activeSubTab === 'karigars' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '1.25rem' }}>
           {karigars.length === 0 ? (
-            <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2.5rem 1rem' }}>
+            <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem 1rem' }}>
               <Users size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
-              <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Karigars Registered Yet</h3>
+              <h3 style={{ fontSize: '1.15rem', fontWeight: '800' }}>No Karigars Registered Yet</h3>
               <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1rem' }}>
                 Register your karigars so they can log into their 3-step mobile screen and receive orders.
               </p>
@@ -222,35 +224,37 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
             </div>
           ) : (
             karigars.map((k) => (
-              <div key={k.karigar_id} className="card" style={{ marginBottom: 0, display: 'flex', flexDirection: 'column' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
-                  <div>
-                    <h3 style={{ fontSize: '1.1rem', fontWeight: '800', color: 'var(--text-main)' }}>{k.name}</h3>
-                    <span className="badge badge-issued" style={{ marginTop: '0.25rem' }}>
-                      Karigar ID: #{k.karigar_id}
-                    </span>
+              <div key={k.karigar_id} className="card" style={{ marginBottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
+                    <div>
+                      <h3 style={{ fontSize: '1.15rem', fontWeight: '800', color: 'var(--text-main)' }}>{k.name}</h3>
+                      <span className="badge badge-issued" style={{ marginTop: '0.25rem' }}>
+                        Karigar ID: #{k.karigar_id}
+                      </span>
+                    </div>
+                    <button
+                      className="btn btn-danger btn-sm"
+                      title="Remove Karigar"
+                      onClick={() => handleDeleteKarigar(k.karigar_id, k.name)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
                   </div>
-                  <button
-                    className="btn btn-danger btn-sm"
-                    title="Remove Karigar"
-                    onClick={() => handleDeleteKarigar(k.karigar_id, k.name)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
 
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.75rem', fontSize: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
-                    <Phone size={14} color="var(--primary)" />
-                    <span>Phone: <strong style={{ color: 'var(--text-main)' }}>{k.contact_number || k.phone || 'N/A'}</strong></span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
-                    <Mail size={14} color="var(--accent)" />
-                    <span>Login Email: <strong style={{ color: 'var(--text-main)' }}>{k.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@ethnicwear.com</strong></span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
-                    <Briefcase size={14} color="#10b981" />
-                    <span>Role: <strong style={{ color: '#10b981' }}>Artisan (Exclusive Mobile Screen)</strong></span>
+                  <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.75rem', fontSize: '0.85rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
+                      <Phone size={14} color="var(--primary)" />
+                      <span>Phone: <strong style={{ color: 'var(--text-main)' }}>{k.contact_number || k.phone || 'N/A'}</strong></span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
+                      <Mail size={14} color="var(--accent)" />
+                      <span>Login: <strong style={{ color: 'var(--text-main)' }}>{k.name.toLowerCase().replace(/[^a-z0-9]/g, '')}@ethnicwear.com</strong></span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-muted)' }}>
+                      <Briefcase size={14} color="#10b981" />
+                      <span>Role: <strong style={{ color: '#10b981' }}>Artisan (Exclusive Mobile View)</strong></span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -263,9 +267,9 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
       {activeSubTab === 'coordinators' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '1.25rem' }}>
           {coordinators.length === 0 ? (
-            <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '2.5rem 1rem' }}>
+            <div className="card" style={{ gridColumn: '1 / -1', textAlign: 'center', padding: '3rem 1rem' }}>
               <Shield size={48} color="var(--text-muted)" style={{ marginBottom: '0.5rem' }} />
-              <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>No Coordinators Added Yet</h3>
+              <h3 style={{ fontSize: '1.15rem', fontWeight: '800' }}>No Coordinators Added Yet</h3>
               <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginBottom: '1rem' }}>
                 Add production coordinators to manage orders, stock inventory, and fabric kitting.
               </p>
@@ -278,7 +282,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
               <div key={c.id} className="card" style={{ marginBottom: 0 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
                   <div>
-                    <h3 style={{ fontSize: '1.1rem', fontWeight: '800', color: 'var(--text-main)' }}>{c.name}</h3>
+                    <h3 style={{ fontSize: '1.15rem', fontWeight: '800', color: 'var(--text-main)' }}>{c.name}</h3>
                     <span className="badge badge-fabrication" style={{ marginTop: '0.25rem' }}>
                       Role: Production Coordinator
                     </span>
@@ -311,7 +315,7 @@ export default function KarigarManager({ karigars = [], onKarigarsUpdate }) {
             </div>
 
             {error && (
-              <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: '0.5rem', marginBottom: '1rem', fontSize: '0.875rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <div style={{ background: '#fee2e2', color: '#b91c1c', padding: '0.75rem', borderRadius: 'var(--radius-md)', marginBottom: '1rem', fontSize: '0.875rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                 <AlertCircle size={16} /> {error}
               </div>
             )}

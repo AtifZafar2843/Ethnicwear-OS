@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors, Layers, ArrowRight } from 'lucide-react';
+import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors, Layers, ArrowRight, ShieldAlert, Sparkles, TrendingUp } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function OwnerDashboard() {
@@ -167,7 +167,6 @@ export default function OwnerDashboard() {
           });
         }
 
-        // Add alert for pending fabric issues
         if (pendingFabricList.length > 0) {
           alerts.push({
             type: 'partial_fabric_pending',
@@ -238,82 +237,114 @@ export default function OwnerDashboard() {
 
   if (loading) {
     return (
-      <div className="card" style={{ textAlign: 'center', padding: '3rem 1rem' }}>
-        <Flame size={40} className="spinning" color="var(--primary)" style={{ marginBottom: '1rem' }} />
-        <h3 style={{ fontSize: '1.1rem', fontWeight: '700' }}>Loading Owner Dashboard...</h3>
-        <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Fetching live orders, delay timers, and karigar workload</p>
+      <div className="card" style={{ textAlign: 'center', padding: '3.5rem 1rem' }}>
+        <Flame size={42} className="spinning" color="var(--primary)" style={{ marginBottom: '1rem' }} />
+        <h3 style={{ fontSize: '1.2rem', fontWeight: '800' }}>Loading Executive Dashboard...</h3>
+        <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>Fetching live orders, delay timers, and karigar workload</p>
       </div>
     );
   }
 
   return (
     <div>
-      {/* Executive Counts Row */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            <span>PENDING ORDERS</span>
+      {/* Top Welcome Card */}
+      <div className="card" style={{ background: 'linear-gradient(135deg, #ffffff 0%, #f8fafc 100%)', border: '1px solid var(--border)' }}>
+        <div className="card-title">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+            <div style={{ background: 'var(--primary-subtle)', padding: '0.5rem', borderRadius: 'var(--radius-md)' }}>
+              <LayoutDashboard color="var(--primary)" size={24} />
+            </div>
+            <div>
+              <h2 style={{ fontSize: '1.25rem', fontWeight: '800', color: 'var(--text-main)' }}>Owner Operations Overview</h2>
+              <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: '500' }}>
+                Real-time manufacturing intelligence, artisan bottlenecks, and delivery commitments
+              </span>
+            </div>
+          </div>
+          <button className="btn btn-secondary btn-sm" onClick={fetchStats}>
+            <Clock size={14} /> Refresh Live Metrics
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Metric Cards Row */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1.25rem', marginBottom: '1.5rem' }}>
+        <div className="kpi-card pending">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)' }}>
+              PENDING ORDERS
+            </span>
             <Clock color="var(--accent)" size={20} />
           </div>
-          <div style={{ fontSize: '2.25rem', fontWeight: '800', color: 'var(--accent)' }}>
+          <div className="kpi-value" style={{ color: 'var(--accent)' }}>
             {stats.counts.pending}
           </div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>Active commercial batches</div>
         </div>
 
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            <span>IN FABRICATION & QC</span>
+        <div className="kpi-card in-progress">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)' }}>
+              IN FABRICATION & QC
+            </span>
             <Flame color="var(--primary)" size={20} />
           </div>
-          <div style={{ fontSize: '2.25rem', fontWeight: '800', color: 'var(--primary)' }}>
+          <div className="kpi-value" style={{ color: 'var(--primary)' }}>
             {stats.counts.in_progress}
           </div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>Components on stitching floor</div>
         </div>
 
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            <span>PARTIAL FABRIC PENDING</span>
+        <div className="kpi-card warning">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)' }}>
+              PARTIAL FABRIC PENDING
+            </span>
             <Scissors color="#d97706" size={20} />
           </div>
-          <div style={{ fontSize: '2.25rem', fontWeight: '800', color: '#d97706' }}>
+          <div className="kpi-value" style={{ color: '#d97706' }}>
             {stats.counts.pending_fabric_issues}
           </div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>Awaiting 2nd tranche issue</div>
         </div>
 
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-title" style={{ fontSize: '0.85rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            <span>DELIVERED ORDERS</span>
+        <div className="kpi-card success">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '0.75rem', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)' }}>
+              DELIVERED ORDERS
+            </span>
             <PackageCheck color="#10b981" size={20} />
           </div>
-          <div style={{ fontSize: '2.25rem', fontWeight: '800', color: '#10b981' }}>
+          <div className="kpi-value" style={{ color: '#10b981' }}>
             {stats.counts.delivered}
           </div>
+          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem' }}>Dispatched to retail partners</div>
         </div>
       </div>
 
       {/* Urgent System Alerts Banner */}
       {stats.alerts.length > 0 && (
-        <div className="card" style={{ background: '#fff1f2', border: '1px solid #fecdd3' }}>
+        <div className="card" style={{ background: '#fff1f2', border: '1px solid #fecdd3', boxShadow: 'none' }}>
           <div className="card-title" style={{ color: '#9f1239', marginBottom: '0.75rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <AlertTriangle color="#9f1239" size={22} />
-              <span>URGENT ACTIONABLE ALERTS ({stats.alerts.length})</span>
+              <ShieldAlert color="#9f1239" size={22} />
+              <span>URGENT BOTTLENECK ALERTS ({stats.alerts.length})</span>
             </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
             {stats.alerts.map((alert, idx) => (
-              <div key={idx} style={{ background: 'white', padding: '0.65rem 0.875rem', borderRadius: '0.5rem', border: '1px solid #fecdd3', fontSize: '0.85rem' }}>
+              <div key={idx} style={{ background: 'white', padding: '0.75rem 1rem', borderRadius: 'var(--radius-md)', border: '1px solid #fecdd3', fontSize: '0.85rem' }}>
                 <strong style={{ color: '#9f1239' }}>{alert.title}: </strong>
-                <span>{alert.description}</span>
+                <span style={{ color: 'var(--text-body)' }}>{alert.description}</span>
               </div>
             ))}
           </div>
         </div>
       )}
 
-      {/* Pending Fabric Issue Breakdown Card (if any) */}
+      {/* Pending Fabric Tranches Grid */}
       {stats.pending_fabric_items.length > 0 && (
-        <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a' }}>
+        <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a', boxShadow: 'none' }}>
           <h3 className="card-title" style={{ color: '#92400e' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <Scissors size={20} color="#d97706" />
@@ -323,16 +354,16 @@ export default function OwnerDashboard() {
           <p style={{ fontSize: '0.8rem', color: '#78350f', marginBottom: '0.875rem' }}>
             These orders have received initial fabric, but still have pending meters remaining. You can issue the remaining fabric or close/waive the remainder in Orders & Kitting.
           </p>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '0.875rem' }}>
             {stats.pending_fabric_items.map((item, idx) => (
-              <div key={idx} style={{ background: 'white', padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid #fde68a' }}>
-                <div style={{ fontWeight: '800', fontSize: '0.9rem', color: 'var(--text-main)' }}>
+              <div key={idx} style={{ background: 'white', padding: '0.875rem', borderRadius: 'var(--radius-md)', border: '1px solid #fde68a' }}>
+                <div style={{ fontWeight: '800', fontSize: '0.925rem', color: 'var(--text-main)' }}>
                   {item.order_id} — {item.design_name} ({item.item_name})
                 </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
                   Karigar: <strong style={{ color: 'var(--primary)' }}>{item.karigar_name}</strong> | Fabric: {item.fabric_type}
                 </div>
-                <div style={{ fontSize: '0.8rem', marginTop: '0.4rem', display: 'flex', justifyContent: 'space-between', background: '#fef3c7', padding: '0.3rem 0.5rem', borderRadius: '0.35rem' }}>
+                <div style={{ fontSize: '0.8rem', marginTop: '0.5rem', display: 'flex', justifyContent: 'space-between', background: '#fef3c7', padding: '0.35rem 0.6rem', borderRadius: 'var(--radius-sm)' }}>
                   <span>Issued: <strong>{item.already_issued}m</strong></span>
                   <span style={{ color: '#b45309', fontWeight: '800' }}>Pending: {item.pending_meters}m</span>
                 </div>
@@ -342,7 +373,7 @@ export default function OwnerDashboard() {
         </div>
       )}
 
-      {/* Pending Dyeing Approval Side-Action Notifications */}
+      {/* Pending Dyeing Approval Cards */}
       {pendingDyeingList.length > 0 && (
         <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a' }}>
           <h3 className="card-title" style={{ color: '#92400e' }}>
@@ -350,17 +381,17 @@ export default function OwnerDashboard() {
           </h3>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '1rem' }}>
             {pendingDyeingList.map((item) => (
-              <div key={item.approval_id} style={{ background: 'white', padding: '0.75rem', borderRadius: '0.5rem', border: '1px solid #fde68a' }}>
-                <img src={item.photo_url} alt="Dyeing Sample" style={{ width: '100%', height: '140px', objectFit: 'cover', borderRadius: '0.375rem', marginBottom: '0.5rem' }} />
-                <div style={{ fontSize: '0.85rem', fontWeight: '700' }}>{item.order_id} ({item.item_name})</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Submitted by: {item.karigar_name}</div>
+              <div key={item.approval_id} style={{ background: 'white', padding: '0.875rem', borderRadius: 'var(--radius-lg)', border: '1px solid #fde68a' }}>
+                <img src={item.photo_url} alt="Dyeing Sample" style={{ width: '100%', height: '150px', objectFit: 'cover', borderRadius: 'var(--radius-md)', marginBottom: '0.65rem' }} />
+                <div style={{ fontSize: '0.875rem', fontWeight: '800' }}>{item.order_id} ({item.item_name})</div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Artisan: {item.karigar_name}</div>
                 <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '0.75rem' }}>{item.reason}</div>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button className="btn btn-success btn-sm" style={{ flex: 1 }} onClick={() => handleDyeingAction(item.approval_id, 'approved')}>
-                    <CheckCircle2 size={12} /> Approve
+                    <CheckCircle2 size={14} /> Approve
                   </button>
                   <button className="btn btn-danger btn-sm" style={{ flex: 1 }} onClick={() => handleDyeingAction(item.approval_id, 'rejected')}>
-                    <XCircle size={12} /> Reject
+                    <XCircle size={14} /> Reject
                   </button>
                 </div>
               </div>
@@ -371,13 +402,13 @@ export default function OwnerDashboard() {
 
       {/* DUAL DELAY TIMERS & ACTIVE ORDERS TABLE */}
       <div className="card">
-        <h3 className="card-title">Active Orders — Dual Delay Timers Tracker</h3>
-        <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-          Independent tracking for <strong>Order Age</strong> (since created) and <strong>Fabric-to-Karigar Age</strong> (since fabric was issued). Helps spot bottlenecks instantly.
+        <h3 className="card-title">Dual Delay Timers Tracker (Bottleneck Detection)</h3>
+        <p style={{ fontSize: '0.825rem', color: 'var(--text-muted)', marginBottom: '1.15rem' }}>
+          Independent timers track <strong>Order Age</strong> (time since retailer placed order) and <strong>Fabric-to-Karigar Age</strong> (time since fabric was delivered to workshop).
         </p>
 
         {stats.active_line_items_with_timers.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '2rem 1rem', color: 'var(--text-muted)', fontSize: '0.875rem' }}>
+          <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-muted)', fontSize: '0.875rem' }}>
             No active pending orders currently. Create an order to track dual delay timers!
           </div>
         ) : (
@@ -386,11 +417,11 @@ export default function OwnerDashboard() {
               <thead>
                 <tr>
                   <th>Order & Component</th>
-                  <th>Party / Pool</th>
+                  <th>Party / Destination</th>
                   <th>Karigar</th>
                   <th>Status & Fabric</th>
-                  <th>Order Age (Creation)</th>
-                  <th>Fabric-to-Karigar Age</th>
+                  <th>Order Age (Since Created)</th>
+                  <th>Fabric Age (With Karigar)</th>
                 </tr>
               </thead>
               <tbody>
@@ -407,7 +438,7 @@ export default function OwnerDashboard() {
                       <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
                       <td>
                         {item.is_partially_issued ? (
-                          <span className="badge" style={{ background: '#fef3c7', color: '#b45309' }}>
+                          <span className="badge badge-pending">
                             ⚠️ Partial ({item.already_issued}m / {item.pending_meters}m Pend)
                           </span>
                         ) : (
@@ -441,26 +472,26 @@ export default function OwnerDashboard() {
         )}
       </div>
 
-      {/* Karigar Load Grid */}
+      {/* Karigar Workload Grid */}
       <div className="card">
-        <h3 className="card-title">Karigar Workload Distribution</h3>
+        <h3 className="card-title">Artisan Workload Distribution</h3>
         {stats.karigar_load.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            No Karigars added yet. Add Karigars in the "Team & Logins" tab!
+          <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            No Karigars added yet. Register Karigars in the "Team & Logins" tab!
           </div>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1.25rem' }}>
             {stats.karigar_load.map((k) => (
-              <div key={k.karigar_id} style={{ background: '#f8fafc', padding: '1rem', borderRadius: '0.5rem', border: '1px solid var(--border)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.5rem' }}>
-                  <Users color="var(--primary)" size={18} />
-                  <h4 style={{ fontSize: '1rem', fontWeight: '700' }}>{k.name}</h4>
+              <div key={k.karigar_id} style={{ background: 'var(--bg-subtle)', padding: '1.25rem', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                  <Users color="var(--primary)" size={20} />
+                  <h4 style={{ fontSize: '1.05rem', fontWeight: '800' }}>{k.name}</h4>
                 </div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                  Active Jobs: <strong style={{ color: 'var(--primary)', fontSize: '1rem' }}>{k.active_line_items}</strong>
+                <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>
+                  Active Jobs in Queue: <strong style={{ color: 'var(--primary)', fontSize: '1.15rem' }}>{k.active_line_items}</strong>
                 </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                  Total Historical Jobs: {k.total_line_items}
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                  Total Lifetime Jobs: {k.total_line_items}
                 </div>
               </div>
             ))}
@@ -468,16 +499,16 @@ export default function OwnerDashboard() {
         )}
       </div>
 
-      {/* Stock Production & Finished Goods Snapshot */}
+      {/* Stock Production Pool Snapshot */}
       <div className="card">
-        <h3 className="card-title">Stock Production Pool Snapshot</h3>
-        <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-          Finished pieces produced as general stock (not committed to any party). Ready for immediate sale/allocation.
+        <h3 className="card-title">General Finished Goods Stock Pool</h3>
+        <p style={{ fontSize: '0.825rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
+          Garments fabricated as General Stock (available for immediate fulfillment/allocation to any buyer).
         </p>
 
         {stats.stock_production_snapshot.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
-            No stock production orders currently.
+          <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            No active stock production batches currently.
           </div>
         ) : (
           <div className="table-container">
@@ -486,8 +517,8 @@ export default function OwnerDashboard() {
                 <tr>
                   <th>Order ID</th>
                   <th>Design Name</th>
-                  <th>Target Qty</th>
-                  <th>Produced Pieces Received</th>
+                  <th>Target Pieces</th>
+                  <th>Completed & Received</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -496,7 +527,7 @@ export default function OwnerDashboard() {
                   <tr key={sp.order_id}>
                     <td style={{ fontWeight: '700', color: 'var(--primary)' }}>{sp.order_id}</td>
                     <td>{sp.design_name}</td>
-                    <td>{sp.total_qty} pcs</td>
+                    <td><strong>{sp.total_qty} pcs</strong></td>
                     <td style={{ fontWeight: '700', color: '#10b981' }}>{sp.finished_pcs} pcs</td>
                     <td><span className="badge badge-packed">{sp.status}</span></td>
                   </tr>
