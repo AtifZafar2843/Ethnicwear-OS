@@ -1,16 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors, Layers, ArrowRight, ShieldAlert, Sparkles, TrendingUp } from 'lucide-react';
+import { LayoutDashboard, Clock, AlertTriangle, Users, PackageCheck, CheckCircle2, XCircle, Flame, Scissors, Layers, ArrowRight, ShieldAlert, Sparkles, TrendingUp, Eye, Calendar, User, Package } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 
 export default function OwnerDashboard() {
   const [stats, setStats] = useState({
     counts: { pending: 0, in_progress: 0, delivered: 0, pending_fabric_issues: 0 },
     karigar_load: [],
-    active_line_items_with_timers: [],
+    active_orders_summary: [],
     pending_fabric_items: [],
     alerts: [],
     stock_production_snapshot: []
   });
+  const [selectedOrderDetails, setSelectedOrderDetails] = useState(null); // Active Order Drill Down Modal
   const [dyeingApprovals, setDyeingApprovals] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -23,8 +24,8 @@ export default function OwnerDashboard() {
         const today = new Date();
 
         // Fetch parallel Supabase tables
-        const [resOrders, resLineItems, resKarigars, resDyeing, resProcurement, resParties, resDesigns, resDesignItems, resIssues] = await Promise.all([
-          supabase.from('orders').select('*'),
+        const [resOrders, resLineItems, resKarigars, resDyeing, resProcurement, resParties, resDesigns, resDesignItems, resIssues, resReceives, resQC] = await Promise.all([
+          supabase.from('orders').select('*').order('order_date', { ascending: false }),
           supabase.from('order_line_items').select('*'),
           supabase.from('karigars').select('*'),
           supabase.from('dyeing_approvals').select('*').order('timestamp', { ascending: false }),
@@ -32,7 +33,9 @@ export default function OwnerDashboard() {
           supabase.from('parties').select('*'),
           supabase.from('designs').select('*'),
           supabase.from('design_items').select('*'),
-          supabase.from('fabric_issue').select('*')
+          supabase.from('fabric_issue').select('*'),
+          supabase.from('received_from_karigar').select('*'),
+          supabase.from('qc_records').select('*')
         ]);
 
         const orders = resOrders.data || [];
@@ -44,6 +47,8 @@ export default function OwnerDashboard() {
         const designs = resDesigns.data || [];
         const designItems = resDesignItems.data || [];
         const issues = resIssues.data || [];
+        const receiveLogs = resReceives.data || [];
+        const qcList = resQC.data || [];
 
         setDyeingApprovals(dyeing.map(da => {
           const li = lineItems.find(l => l.line_item_id === da.line_item_id) || {};
@@ -106,43 +111,70 @@ export default function OwnerDashboard() {
           };
         });
 
-        // Line Items with Timers
-        const activeLineItems = lineItems
-          .filter(l => !['Closed', 'Dispatched', 'Cancelled'].includes(l.status))
-          .map(l => {
-            const order = orders.find(o => o.order_id === l.order_id) || {};
-            const di = designItems.find(ditem => ditem.design_item_id === l.design_item_id) || {};
-            const parentDesign = designs.find(d => d.design_id === di.design_id) || designs.find(d => d.design_id === order.design_id) || {};
-            const karigar = karigars.find(k => k.karigar_id === l.karigar_id) || {};
-            const party = parties.find(p => p.party_id === order.party_id);
-            const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
-            const alreadyIssued = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
-            const totalRequired = (l.qty_ordered || 0) * (di.fabric_qty_per_piece || 1);
-            const pendingMeters = Math.max(0, totalRequired - alreadyIssued);
+        // ORDER-CENTRIC ACTIVE ORDERS WITH DUAL TIMERS
+        const activeOrdersSummary = orders
+          .filter(o => !['Closed', 'Dispatched', 'Cancelled - Terminated'].includes(o.status))
+          .map(o => {
+            const party = parties.find(p => p.party_id === o.party_id);
+            const singleDesign = designs.find(d => d.design_id === o.design_id);
+            const orderLineItems = lineItems.filter(l => l.order_id === o.order_id);
 
-            const createdDate = new Date(order.order_date || today);
+            const componentsWithDetails = orderLineItems.map(l => {
+              const di = designItems.find(ditem => ditem.design_item_id === l.design_item_id) || {};
+              const parentDesign = designs.find(des => des.design_id === di.design_id) || singleDesign || {};
+              const karigar = karigars.find(k => k.karigar_id === l.karigar_id) || {};
+              const itemIssues = issues.filter(iss => iss.line_item_id === l.line_item_id);
+              const itemQC = qcList.filter(q => q.line_item_id === l.line_item_id);
+              const itemReceives = receiveLogs.filter(r => r.line_item_id === l.line_item_id);
+
+              const alreadyIssued = itemIssues.reduce((sum, iss) => sum + parseFloat(iss.quantity_issued || 0), 0);
+              const totalRequired = (l.qty_ordered || 0) * (di.fabric_qty_per_piece || 1);
+              const pendingMeters = Math.max(0, totalRequired - alreadyIssued);
+              const totalReceived = itemReceives.reduce((sum, r) => sum + (r.qty_received || 0), 0) || (l.qty_received_cumulative || 0);
+
+              let fabricAgeDays = null;
+              if (l.fabric_issued_date) {
+                const issuedDate = new Date(l.fabric_issued_date);
+                fabricAgeDays = Math.max(0, Math.floor((today - issuedDate) / (1000 * 60 * 60 * 24)));
+              }
+
+              return {
+                ...l,
+                item_name: di.item_name || 'Component',
+                fabric_type: di.fabric_type || 'Fabric',
+                fabric_qty_per_piece: di.fabric_qty_per_piece,
+                design_name: parentDesign.name || 'Design',
+                karigar_name: karigar.name || 'Unassigned',
+                total_fabric_required: totalRequired,
+                total_fabric_issued: alreadyIssued,
+                pending_fabric_meters: pendingMeters,
+                qty_received_cumulative: totalReceived,
+                fabric_to_karigar_age_days: fabricAgeDays,
+                is_qc_passed: itemQC.some(q => q.result === 'pass') || l.status === 'Packed'
+              };
+            });
+
+            const createdDate = new Date(o.order_date || today);
             const orderAgeDays = Math.max(0, Math.floor((today - createdDate) / (1000 * 60 * 60 * 24)));
 
-            let fabricAgeDays = null;
-            if (l.fabric_issued_date) {
-              const issuedDate = new Date(l.fabric_issued_date);
-              fabricAgeDays = Math.max(0, Math.floor((today - issuedDate) / (1000 * 60 * 60 * 24)));
-            }
+            const maxFabricAgeDays = componentsWithDetails.reduce((max, c) => c.fabric_to_karigar_age_days !== null ? Math.max(max, c.fabric_to_karigar_age_days) : max, 0);
+            const distinctDesigns = Array.from(new Set(componentsWithDetails.map(it => it.design_name)));
+            const designSummary = distinctDesigns.length > 0 ? distinctDesigns.join(' + ') : (singleDesign ? singleDesign.name : 'Custom Design');
+
+            const totalIssuedMeters = componentsWithDetails.reduce((sum, c) => sum + (c.total_fabric_issued || 0), 0);
+            const totalRequiredMeters = componentsWithDetails.reduce((sum, c) => sum + (c.total_fabric_required || 0), 0);
+            const minReceivedPieces = componentsWithDetails.length > 0 ? Math.min(...componentsWithDetails.map(c => c.qty_received_cumulative || 0)) : 0;
 
             return {
-              ...l,
-              order_date: order.order_date,
-              expected_delivery: order.expected_delivery,
-              job_type: order.job_type,
-              party_name: party ? party.name : 'Stock Pool',
-              design_name: parentDesign.name || 'Design',
-              item_name: di.item_name || 'Component',
-              karigar_name: karigar.name || 'Unassigned',
+              ...o,
+              party_name: o.job_type === 'Stock Production' ? 'General Stock Inventory Pool' : (party ? party.name : 'Stock Pool'),
+              design_name: designSummary,
               order_age_days: orderAgeDays,
-              fabric_to_karigar_age_days: fabricAgeDays,
-              already_issued: alreadyIssued,
-              pending_meters: pendingMeters,
-              is_partially_issued: alreadyIssued > 0 && pendingMeters > 0 && l.status !== 'Fabric Fully Issued'
+              max_fabric_age_days: maxFabricAgeDays,
+              total_issued_meters: totalIssuedMeters,
+              total_required_meters: totalRequiredMeters,
+              min_received_pieces: minReceivedPieces,
+              components: componentsWithDetails
             };
           });
 
@@ -202,7 +234,7 @@ export default function OwnerDashboard() {
         setStats({
           counts: { pending, in_progress: inProgress, delivered, pending_fabric_issues: pendingFabricList.length },
           karigar_load: karigarLoad,
-          active_line_items_with_timers: activeLineItems,
+          active_orders_summary: activeOrdersSummary,
           pending_fabric_items: pendingFabricList,
           alerts,
           stock_production_snapshot: stockSnapshot
@@ -342,37 +374,6 @@ export default function OwnerDashboard() {
         </div>
       )}
 
-      {/* Pending Fabric Tranches Grid */}
-      {stats.pending_fabric_items.length > 0 && (
-        <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a', boxShadow: 'none' }}>
-          <h3 className="card-title" style={{ color: '#92400e' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Scissors size={20} color="#d97706" />
-              <span>Orders Waiting for 2nd Fabric Tranche ({stats.pending_fabric_items.length})</span>
-            </div>
-          </h3>
-          <p style={{ fontSize: '0.8rem', color: '#78350f', marginBottom: '0.875rem' }}>
-            These orders have received initial fabric, but still have pending meters remaining. You can issue the remaining fabric or close/waive the remainder in Orders & Kitting.
-          </p>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '0.875rem' }}>
-            {stats.pending_fabric_items.map((item, idx) => (
-              <div key={idx} style={{ background: 'white', padding: '0.875rem', borderRadius: 'var(--radius-md)', border: '1px solid #fde68a' }}>
-                <div style={{ fontWeight: '800', fontSize: '0.925rem', color: 'var(--text-main)' }}>
-                  {item.order_id} — {item.design_name} ({item.item_name})
-                </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                  Karigar: <strong style={{ color: 'var(--primary)' }}>{item.karigar_name}</strong> | Fabric: {item.fabric_type}
-                </div>
-                <div style={{ fontSize: '0.8rem', marginTop: '0.5rem', display: 'flex', justifyContent: 'space-between', background: '#fef3c7', padding: '0.35rem 0.6rem', borderRadius: 'var(--radius-sm)' }}>
-                  <span>Issued: <strong>{item.already_issued}m</strong></span>
-                  <span style={{ color: '#b45309', fontWeight: '800' }}>Pending: {item.pending_meters}m</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* Pending Dyeing Approval Cards */}
       {pendingDyeingList.length > 0 && (
         <div className="card" style={{ background: '#fffbeb', border: '1px solid #fde68a' }}>
@@ -400,79 +401,185 @@ export default function OwnerDashboard() {
         </div>
       )}
 
-      {/* DUAL DELAY TIMERS & ACTIVE ORDERS TABLE */}
+      {/* ================= ORDER-CENTRIC DRILL-DOWN CARDS GRID ================= */}
       <div className="card">
-        <h3 className="card-title">Dual Delay Timers Tracker (Bottleneck Detection)</h3>
-        <p style={{ fontSize: '0.825rem', color: 'var(--text-muted)', marginBottom: '1.15rem' }}>
-          Independent timers track <strong>Order Age</strong> (time since retailer placed order) and <strong>Fabric-to-Karigar Age</strong> (time since fabric was delivered to workshop).
+        <div className="card-title">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Package color="var(--primary)" size={22} />
+            <span>Active Production Orders & Delay Timers ({stats.active_orders_summary.length})</span>
+          </div>
+        </div>
+        <p style={{ fontSize: '0.825rem', color: 'var(--text-muted)', marginBottom: '1.25rem' }}>
+          Click on any order card below to open its full granular drill-down (components, fabric breakdown, and artisan status).
         </p>
 
-        {stats.active_line_items_with_timers.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-            No active pending orders currently. Create an order to track dual delay timers!
+        {stats.active_orders_summary.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-muted)', fontSize: '0.875rem' }}>
+            No active orders currently in manufacturing queue.
           </div>
         ) : (
-          <div className="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>Order & Component</th>
-                  <th>Party / Destination</th>
-                  <th>Karigar</th>
-                  <th>Status & Fabric</th>
-                  <th>Order Age (Since Created)</th>
-                  <th>Fabric Age (With Karigar)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stats.active_line_items_with_timers.map((item) => {
-                  const orderAgeUrgent = item.order_age_days > 10;
-                  const fabricAgeUrgent = item.fabric_to_karigar_age_days !== null && item.fabric_to_karigar_age_days > 7;
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '1.25rem' }}>
+            {stats.active_orders_summary.map((order) => {
+              const orderAgeUrgent = order.order_age_days > 10;
+              const fabricAgeUrgent = order.max_fabric_age_days > 7;
 
-                  return (
-                    <tr key={item.line_item_id}>
-                      <td style={{ fontWeight: '700' }}>
-                        {item.order_id} — <span style={{ color: 'var(--primary)' }}>{item.design_name}</span> ({item.item_name})
-                      </td>
-                      <td>{item.party_name}</td>
-                      <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{item.karigar_name}</td>
-                      <td>
-                        {item.is_partially_issued ? (
-                          <span className="badge badge-pending">
-                            ⚠️ Partial ({item.already_issued}m / {item.pending_meters}m Pend)
-                          </span>
-                        ) : (
-                          <span className="badge badge-issued">{item.status}</span>
-                        )}
-                      </td>
-
-                      {/* Timer 1: Order Age */}
-                      <td>
-                        <div className={`timer-chip ${orderAgeUrgent ? 'urgent' : item.order_age_days > 5 ? 'warning' : 'normal'}`}>
-                          <Clock size={12} /> {item.order_age_days} Day(s) Old
+              return (
+                <div
+                  key={order.order_id}
+                  className="card"
+                  style={{
+                    marginBottom: 0,
+                    cursor: 'pointer',
+                    border: '1px solid var(--border)',
+                    boxShadow: 'var(--shadow-sm)',
+                    transition: 'all 0.2s ease',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between'
+                  }}
+                  onClick={() => setSelectedOrderDetails(order)}
+                >
+                  <div>
+                    {/* Header */}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                          <h3 style={{ fontSize: '1.1rem', fontWeight: '900', color: 'var(--text-main)' }}>{order.order_id}</h3>
+                          <span className="badge badge-issued" style={{ fontSize: '0.7rem' }}>{order.job_type}</span>
                         </div>
-                      </td>
+                        <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.2rem', fontWeight: '600' }}>
+                          {order.party_name}
+                        </div>
+                      </div>
 
-                      {/* Timer 2: Fabric-to-Karigar Age */}
-                      <td>
-                        {item.fabric_to_karigar_age_days !== null ? (
-                          <div className={`timer-chip ${fabricAgeUrgent ? 'urgent' : item.fabric_to_karigar_age_days > 4 ? 'warning' : 'normal'}`}>
-                            <Clock size={12} /> {item.fabric_to_karigar_age_days} Day(s) With Karigar
-                          </div>
-                        ) : (
-                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Fabric Not Issued Yet</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      <span className="badge badge-fabrication" style={{ fontSize: '0.725rem' }}>
+                        {order.status}
+                      </span>
+                    </div>
+
+                    {/* Summary Info */}
+                    <div style={{ background: 'var(--bg-subtle)', padding: '0.75rem', borderRadius: 'var(--radius-md)', marginBottom: '0.875rem', border: '1px solid var(--border)' }}>
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: '700' }}>
+                        Design & Quantity
+                      </div>
+                      <div style={{ fontSize: '0.95rem', fontWeight: '800', color: 'var(--primary)', marginTop: '0.2rem' }}>
+                        {order.design_name}
+                      </div>
+                      <div style={{ fontSize: '1.2rem', fontWeight: '900', color: 'var(--text-main)', marginTop: '0.25rem' }}>
+                        {order.total_qty} <span style={{ fontSize: '0.85rem', fontWeight: '600', color: 'var(--text-muted)' }}>Pieces ({order.components.length} components)</span>
+                      </div>
+                    </div>
+
+                    {/* Dual Delay Timers */}
+                    <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.875rem' }}>
+                      <div className={`timer-chip ${orderAgeUrgent ? 'urgent' : order.order_age_days > 5 ? 'warning' : 'normal'}`}>
+                        <Clock size={12} /> {order.order_age_days}d Order Age
+                      </div>
+                      <div className={`timer-chip ${fabricAgeUrgent ? 'urgent' : order.max_fabric_age_days > 4 ? 'warning' : 'normal'}`}>
+                        <Scissors size={12} /> {order.max_fabric_age_days}d With Artisan
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
+                      <Calendar size={14} color="var(--primary)" />
+                      <span>Target Delivery: <strong style={{ color: 'var(--text-main)' }}>{order.expected_delivery}</strong></span>
+                    </div>
+                  </div>
+
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    style={{ width: '100%', justifyContent: 'center', fontWeight: '700' }}
+                    onClick={(e) => { e.stopPropagation(); setSelectedOrderDetails(order); }}
+                  >
+                    <Eye size={14} /> View Order Details ({order.components.length} Components)
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
 
-      {/* Karigar Workload Grid */}
+      {/* ================= ORDER DRILL-DOWN MODAL ================= */}
+      {selectedOrderDetails && (
+        <div className="modal-overlay" onClick={() => setSelectedOrderDetails(null)}>
+          <div className="modal-card" style={{ maxWidth: '800px', width: '95%' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <h3 className="modal-title">{selectedOrderDetails.order_id}</h3>
+                  <span className="badge badge-issued">{selectedOrderDetails.job_type}</span>
+                  <span className="badge badge-fabrication">{selectedOrderDetails.status}</span>
+                </div>
+                <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                  Party: <strong style={{ color: 'var(--text-main)' }}>{selectedOrderDetails.party_name}</strong> | Target: <strong>{selectedOrderDetails.total_qty} pcs</strong> | Delivery: <strong>{selectedOrderDetails.expected_delivery}</strong>
+                </div>
+              </div>
+              <button className="btn btn-secondary btn-sm" onClick={() => setSelectedOrderDetails(null)}>✕</button>
+            </div>
+
+            {/* Components Breakdown Table */}
+            <div style={{ marginTop: '0.5rem' }}>
+              <h4 style={{ fontSize: '0.85rem', fontWeight: '800', textTransform: 'uppercase', color: 'var(--text-muted)', marginBottom: '0.75rem' }}>
+                Component Production & Artisan Breakdown
+              </h4>
+
+              <div className="table-container">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Component</th>
+                      <th>Artisan</th>
+                      <th>Target</th>
+                      <th>Fabric Issued</th>
+                      <th>Received at Store</th>
+                      <th>QC Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedOrderDetails.components.map((comp) => (
+                      <tr key={comp.line_item_id}>
+                        <td>
+                          <span className="badge badge-issued" style={{ marginRight: '0.35rem', fontSize: '0.7rem' }}>
+                            {comp.design_name}
+                          </span>
+                          <strong>{comp.item_name}</strong>
+                        </td>
+                        <td style={{ color: 'var(--primary)', fontWeight: '600' }}>{comp.karigar_name}</td>
+                        <td><strong>{comp.qty_ordered} pcs</strong></td>
+                        <td>
+                          <strong style={{ color: '#10b981' }}>{comp.total_fabric_issued}m</strong>
+                          {comp.pending_fabric_meters > 0 && (
+                            <span style={{ color: '#b45309', fontSize: '0.75rem', display: 'block' }}>
+                              ({comp.pending_fabric_meters}m pending)
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <strong style={{ color: comp.qty_received_cumulative > 0 ? '#10b981' : 'var(--text-muted)' }}>
+                            {comp.qty_received_cumulative} pcs
+                          </strong>
+                        </td>
+                        <td>
+                          <span className={`badge ${comp.is_qc_passed ? 'badge-packed' : comp.qty_received_cumulative > 0 ? 'badge-pending' : 'badge-closed'}`}>
+                            {comp.is_qc_passed ? 'QC Passed' : comp.qty_received_cumulative > 0 ? 'QC Pending' : comp.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1.5rem' }}>
+              <button className="btn btn-secondary" onClick={() => setSelectedOrderDetails(null)}>Close View</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Artisan Workload Grid */}
       <div className="card">
         <h3 className="card-title">Artisan Workload Distribution</h3>
         {stats.karigar_load.length === 0 ? (
